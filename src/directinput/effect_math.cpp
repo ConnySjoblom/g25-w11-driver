@@ -37,4 +37,18 @@ std::size_t custom_sample_index(std::uint64_t elapsed_us,
     if (!sample_period_us || !samples) throw std::invalid_argument("custom sample timing must be nonzero");
     return static_cast<std::size_t>((elapsed_us / sample_period_us) % samples);
 }
+int single_axis_direction(Coordinates coordinates, const std::int32_t* directions) {
+    // One axis has no angles in spherical coordinates (cAxes - 1 == 0), so the
+    // direction carries no information: the force is applied as given.
+    if (coordinates == Coordinates::spherical) return 1;
+    if (!directions) return 0;
+    if (coordinates == Coordinates::polar) {
+        // DirectInput polar: hundredths of a degree clockwise from north, so
+        // 9000 is +X (right) and 27000 is -X (left). 0 and 18000 have no X
+        // component; they fall back to +1 rather than silencing the effect.
+        const std::int64_t angle = ((static_cast<std::int64_t>(directions[0]) % 36000) + 36000) % 36000;
+        return angle > 18000 ? -1 : 1;
+    }
+    return directions[0] < 0 ? -1 : 1;
+}
 }

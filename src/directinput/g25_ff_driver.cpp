@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
+#include <cwchar>
 #include <cstddef>
 #include <cstdint>
 #include <cwctype>
@@ -221,6 +223,21 @@ std::int64_t scale(std::int64_t value, DWORD effect_gain, DWORD device_gain) {
            (std::int64_t{DI_FFNOMINALMAX} * DI_FFNOMINALMAX);
 }
 
+// Diagnostic trace, readable with Sysinternals DebugView. Every line starts
+// with "g25ff:" so DebugView can filter on it.
+void trace(const wchar_t* format, ...) {
+    wchar_t buffer[512];
+    va_list args;
+    va_start(args, format);
+    const int written = std::vswprintf(buffer, std::size(buffer), format, args);
+    va_end(args);
+    if (written < 0) return;
+    std::wstring line = L"g25ff: ";
+    line += buffer;
+    line += L"\n";
+    OutputDebugStringW(line.c_str());
+}
+
 class EffectDriver final : public IDirectInputEffectDriver {
 public:
     EffectDriver() { ++live_objects; }
@@ -245,6 +262,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE DeviceID(DWORD version, DWORD external_id, DWORD begin,
                                        DWORD, LPVOID init_data) override {
+        trace(L"DeviceID version=0x%lx external_id=%lu begin=%lu", static_cast<unsigned long>(version),
+              static_cast<unsigned long>(external_id), static_cast<unsigned long>(begin));
         if (version < 0x0500) return DIERR_UNSUPPORTED;
         if (!begin) {
             if (active_external_id_ == external_id) shutdown();
@@ -302,7 +321,11 @@ public:
         versions->dwFFDriverVersion = 0x00010000;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Escape(DWORD, DWORD, LPDIEFFESCAPE) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Escape(DWORD, DWORD effect, LPDIEFFESCAPE escape) override {
+        trace(L"Escape effect=%lu command=%lu -> E_NOTIMPL", static_cast<unsigned long>(effect),
+              escape ? static_cast<unsigned long>(escape->dwCommand) : 0UL);
+        return E_NOTIMPL;
+    }
     HRESULT STDMETHODCALLTYPE SetGain(DWORD external_id, DWORD gain) override {
         std::lock_guard lock(mutex_);
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
@@ -312,6 +335,7 @@ public:
         return bounded == gain ? S_OK : DI_TRUNCATED;
     }
     HRESULT STDMETHODCALLTYPE SendForceFeedbackCommand(DWORD external_id, DWORD command) override {
+        trace(L"SendForceFeedbackCommand command=0x%lx", static_cast<unsigned long>(command));
         std::lock_guard lock(mutex_);
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
         if (!activate_locked()) return DIERR_INPUTLOST;
@@ -344,7 +368,10 @@ public:
             break;
         case DISFFC_SETACTUATORSON: actuators_ = true; break;
         case DISFFC_SETACTUATORSOFF: actuators_ = false; break;
-        default: return E_NOTIMPL;
+        default:
+            trace(L"SendForceFeedbackCommand command=0x%lx not handled -> E_NOTIMPL",
+                  static_cast<unsigned long>(command));
+            return E_NOTIMPL;
         }
         wake_.notify_one();
         return S_OK;
@@ -364,9 +391,25 @@ public:
     }
     HRESULT STDMETHODCALLTYPE DownloadEffect(DWORD external_id, DWORD type, LPDWORD handle,
                                              LPCDIEFFECT input, DWORD flags) override {
-        try { return download_effect(external_id, type, handle, input, flags); }
-        catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-        catch (...) { return DIERR_GENERIC; }
+        HRESULT result{};
+        try { result = download_effect(external_id, type, handle, input, flags); }
+        catch (const std::bad_alloc&) { result = E_OUTOFMEMORY; }
+        catch (...) { result = DIERR_GENERIC; }
+        if (input) {
+            trace(L"DownloadEffect type=%lu dwSize=%lu dwFlags=0x%lx cAxes=%lu axis0=%ld dir0=%ld "
+                  L"cbParams=%lu envelope=%d duration=%lu gain=%lu flags=0x%lx -> hr=0x%08lx",
+                  static_cast<unsigned long>(type), static_cast<unsigned long>(input->dwSize),
+                  static_cast<unsigned long>(input->dwFlags), static_cast<unsigned long>(input->cAxes),
+                  input->cAxes && input->rgdwAxes ? static_cast<long>(input->rgdwAxes[0]) : -1L,
+                  input->cAxes && input->rglDirection ? static_cast<long>(input->rglDirection[0]) : -99999L,
+                  static_cast<unsigned long>(input->cbTypeSpecificParams), input->lpEnvelope ? 1 : 0,
+                  static_cast<unsigned long>(input->dwDuration), static_cast<unsigned long>(input->dwGain),
+                  static_cast<unsigned long>(flags), static_cast<unsigned long>(result));
+        } else {
+            trace(L"DownloadEffect type=%lu with no DIEFFECT -> hr=0x%08lx",
+                  static_cast<unsigned long>(type), static_cast<unsigned long>(result));
+        }
+        return result;
     }
     HRESULT download_effect(DWORD external_id, DWORD type, LPDWORD handle,
                             LPCDIEFFECT input, DWORD flags) {
@@ -374,8 +417,18 @@ public:
         const auto kind = effect_kind(type);
         if (!kind) return DIERR_UNSUPPORTED;
         if (input->dwSize < sizeof(DIEFFECT_DX5)) return E_INVALIDARG;
-        if (input->cAxes != 1 || !input->rgdwAxes || !input->rglDirection) return DIERR_INVALIDPARAM;
-        if ((input->dwFlags & DIEFF_POLAR) || (input->dwFlags & DIEFF_SPHERICAL)) return DIERR_UNSUPPORTED;
+        if (input->cAxes != 1 || !input->rgdwAxes) return DIERR_INVALIDPARAM;
+        // The effect registry entries advertise Cartesian and polar coordinates
+        // (dwCoords 0x30), so DirectInput passes polar and spherical directions
+        // through unconverted. Rejecting them returned DIERR_UNSUPPORTED, which
+        // is E_NOTIMPL (0x80004001): the CreateEffect failure seen in Le Mans
+        // Ultimate. On the wheel's single axis only the sign matters.
+        const auto coordinates = (input->dwFlags & DIEFF_SPHERICAL) ? Coordinates::spherical
+                               : (input->dwFlags & DIEFF_POLAR) ? Coordinates::polar
+                               : Coordinates::cartesian;
+        const int direction = single_axis_direction(
+            coordinates, reinterpret_cast<const std::int32_t*>(input->rglDirection));
+        if (!direction) return DIERR_INVALIDPARAM;
         if (input->lpEnvelope && input->lpEnvelope->dwSize != sizeof(DIENVELOPE)) return E_INVALIDARG;
 
         Effect candidate;
@@ -383,7 +436,7 @@ public:
         candidate.duration = input->dwDuration;
         candidate.gain = std::min(input->dwGain, DWORD{DI_FFNOMINALMAX});
         candidate.start_delay = input->dwSize >= sizeof(DIEFFECT) ? input->dwStartDelay : 0;
-        candidate.direction = input->rglDirection[0] < 0 ? -1 : 1;
+        candidate.direction = direction;
         if (input->lpEnvelope) { candidate.envelope = *input->lpEnvelope; candidate.has_envelope = true; }
         if (!input->lpvTypeSpecificParams) return DIERR_INVALIDPARAM;
         if (*kind == Kind::constant) {
@@ -466,8 +519,11 @@ public:
     HRESULT STDMETHODCALLTYPE StartEffect(DWORD external_id, DWORD handle, DWORD mode, DWORD count) override {
         std::lock_guard lock(mutex_);
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
-        if (!activate_locked()) return DIERR_INPUTLOST;
-        return start_locked(handle, count, (mode & DIES_SOLO) != 0);
+        if (!activate_locked()) { trace(L"StartEffect handle=%lu -> DIERR_INPUTLOST", static_cast<unsigned long>(handle)); return DIERR_INPUTLOST; }
+        const auto result = start_locked(handle, count, (mode & DIES_SOLO) != 0);
+        trace(L"StartEffect handle=%lu mode=0x%lx count=%lu -> hr=0x%08lx", static_cast<unsigned long>(handle),
+              static_cast<unsigned long>(mode), static_cast<unsigned long>(count), static_cast<unsigned long>(result));
+        return result;
     }
     HRESULT STDMETHODCALLTYPE StopEffect(DWORD external_id, DWORD handle) override {
         std::lock_guard lock(mutex_);
@@ -509,6 +565,7 @@ private:
             last_.fill(std::nullopt);
             return true;
         } catch (...) {
+            trace(L"opening the wheel for force feedback failed; FFB is off until the game reinitialises it");
             hardware_failed_ = true;
             hardware_->output.reset();
             hardware_->g29.reset();
@@ -702,7 +759,10 @@ private:
                     if (transport) transport->send(command);
                     else if (g29) g29->send(command);
                 }
-                catch (...) { lock.lock(); hardware_failed_ = true; break; }
+                catch (...) {
+                    trace(L"HID write failed; FFB is off until the game reinitialises it");
+                    lock.lock(); hardware_failed_ = true; break;
+                }
                 lock.lock();
                 last_[slot] = desired[slot];
             }

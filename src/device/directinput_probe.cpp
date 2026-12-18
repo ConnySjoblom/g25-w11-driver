@@ -84,13 +84,13 @@ void run_directinput_test(std::string_view test_effect, HANDLE stop_event) {
     ComPtr<IDirectInputDevice8W> device(raw_device);
     result = device->SetDataFormat(&c_dfDIJoystick2);
     if (FAILED(result)) throw std::runtime_error("DirectInput SetDataFormat failed HRESULT=" + std::to_string(result));
-    auto window = GetConsoleWindow();
-    bool owns_window = false;
-    if (!window) {
-        window = CreateWindowExW(0, L"STATIC", L"g25tool DirectInput", WS_OVERLAPPED,
-                                 0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-        owns_window = window != nullptr;
-    }
+    // Always use a window this process owns. Under Windows Terminal (the
+    // Windows 11 default) GetConsoleWindow returns a pseudo-console window owned
+    // by another process, and an exclusive Acquire on it fails with
+    // ERROR_INVALID_WINDOW_HANDLE (0x80070578).
+    const auto window = CreateWindowExW(0, L"STATIC", L"g25tool DirectInput", WS_OVERLAPPED,
+                                        0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    const bool owns_window = window != nullptr;
     if (!window) throw std::runtime_error("could not create a DirectInput cooperative-level window");
     struct WindowGuard { HWND value; bool owned; ~WindowGuard() { if (owned) DestroyWindow(value); } } window_guard{window, owns_window};
     result = device->SetCooperativeLevel(window, DISCL_EXCLUSIVE | DISCL_BACKGROUND);

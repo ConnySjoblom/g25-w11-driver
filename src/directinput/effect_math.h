@@ -13,4 +13,11 @@ std::int64_t ramp_level(std::int32_t start, std::int32_t end,
                         std::uint64_t elapsed_us, std::uint32_t duration_us);
 std::size_t custom_sample_index(std::uint64_t elapsed_us,
                                 std::uint32_t sample_period_us, std::size_t samples);
+
+// Sign (+1 / -1) of a single-axis effect's direction, from the DIEFFECT
+// coordinate system and rglDirection. directions may be null only for
+// spherical, where one axis carries no angles. Returns 0 when the input is
+// unusable (a null array for Cartesian or polar).
+enum class Coordinates { cartesian, polar, spherical };
+int single_axis_direction(Coordinates coordinates, const std::int32_t* directions);
 }
