@@ -175,17 +175,60 @@ private:
     std::thread thread_;
 };
 
-struct Hardware {
-    DeviceInfo info;
-    std::wstring g29_path;                  // non-empty => drive the virtual G29
-    // Taken lazily, only once the game actually plays an effect. Claiming it
-    // when the device is merely acquired would let any process that touches the
-    // wheel (Steam Input, a launcher) starve the game that is really driving it.
+// An open force-feedback output. Opened, used and closed only on the
+// effect driver's worker thread: WriterLock wraps a Win32 mutex, which must be
+// released by the thread that took it. Members are destroyed in reverse order,
+// so the output session stops the wheel before the transport closes and the
+// writer lock is released last.
+struct Connection {
     std::unique_ptr<WriterLock> writer_lock;
     std::unique_ptr<HidTransport> transport;
     std::unique_ptr<OutputSession> output;
     std::unique_ptr<G29Output> g29;
+    explicit operator bool() const noexcept { return output || g29; }
 };
+
+struct Hardware {
+    DeviceInfo info;
+    std::wstring g29_path;                  // non-empty => drive the virtual G29
+    // Opened lazily, only once the game actually plays an effect. Claiming the
+    // wheel when the device is merely acquired would let any process that
+    // touches it (Steam Input, a launcher) starve the game really driving it.
+    Connection connection;
+};
+
+// How long the worker waits for another g25 writer (the tray's few-millisecond
+// range write) before trying again, and how long it waits between attempts to
+// reopen the wheel after a failure.
+constexpr std::chrono::milliseconds writer_lock_wait{500};
+constexpr std::chrono::milliseconds reconnect_interval{1000};
+
+Connection open_connection(const DeviceInfo& info, const std::wstring& g29_path) {
+    Connection connection;
+    if (!g29_path.empty()) {
+        connection.g29 = std::make_unique<G29Output>(g29_path);
+        connection.g29->send(stop_all());
+        connection.g29->send(disable_autocenter());
+    } else {
+        connection.writer_lock = std::make_unique<WriterLock>(writer_lock_wait);
+        connection.transport = std::make_unique<HidTransport>(info, Access::write);
+        auto output = std::make_unique<OutputSession>(*connection.transport);
+        output->initialize();
+        connection.output = std::move(output);
+    }
+    return connection;
+}
+
+// Stops the wheel and releases it. Must run on the thread that opened it.
+void close_connection(Connection& connection) noexcept {
+    if (connection.output) {
+        try { connection.output->finish(); } catch (...) {}
+    }
+    if (connection.g29) {
+        try { connection.g29->send(stop_all()); connection.g29->send(disable_autocenter()); } catch (...) {}
+    }
+    connection = Connection{};
+}
 
 bool is_virtual_g29_path(const wchar_t* path) {
     if (!path) return false;
@@ -296,6 +339,8 @@ public:
                 active_external_id_ = external_id;
                 quitting_ = false;
                 hardware_failed_ = false;
+                want_output_ = false;
+                retry_at_ = {};
                 pending_range_.reset();
                 last_.fill(std::nullopt);
             }
@@ -338,7 +383,7 @@ public:
         trace(L"SendForceFeedbackCommand command=0x%lx", static_cast<unsigned long>(command));
         std::lock_guard lock(mutex_);
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
-        if (!activate_locked()) return DIERR_INPUTLOST;
+        request_output_locked();
         switch (command) {
         case DISFFC_RESET:
             // Per DirectInput: "the device is reset in the same manner as when
@@ -381,7 +426,7 @@ public:
         if (state->dwSize != sizeof(DIDEVICESTATE)) return E_INVALIDARG;
         std::lock_guard lock(mutex_);
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
-        state->dwState = DIGFFS_POWERON | DIGFFS_SAFETYSWITCHOFF | DIGFFS_USERFFSWITCHON;
+        state->dwState = DIGFFS_POWERON | DIGFFS_SAFETYSWITCHON | DIGFFS_USERFFSWITCHON;
         state->dwState |= effects_.empty() ? DIGFFS_EMPTY : 0;
         state->dwState |= stopped_ ? DIGFFS_STOPPED : 0;
         state->dwState |= paused_ ? DIGFFS_PAUSED : 0;
@@ -504,8 +549,10 @@ public:
             *handle = next_handle_;
             effects_.emplace(*handle, candidate);
         }
-        if ((flags & DIEP_START) && !activate_locked()) return DIERR_INPUTLOST;
-        if (flags & DIEP_START) start_locked(*handle, 1, false);
+        if (flags & DIEP_START) {
+            request_output_locked();
+            start_locked(*handle, 1, false);
+        }
         wake_.notify_one();
         return candidate.gain == input->dwGain ? S_OK : DI_TRUNCATED;
     }
@@ -519,7 +566,7 @@ public:
     HRESULT STDMETHODCALLTYPE StartEffect(DWORD external_id, DWORD handle, DWORD mode, DWORD count) override {
         std::lock_guard lock(mutex_);
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
-        if (!activate_locked()) { trace(L"StartEffect handle=%lu -> DIERR_INPUTLOST", static_cast<unsigned long>(handle)); return DIERR_INPUTLOST; }
+        request_output_locked();
         const auto result = start_locked(handle, count, (mode & DIES_SOLO) != 0);
         trace(L"StartEffect handle=%lu mode=0x%lx count=%lu -> hr=0x%08lx", static_cast<unsigned long>(handle),
               static_cast<unsigned long>(mode), static_cast<unsigned long>(count), static_cast<unsigned long>(result));
@@ -546,33 +593,11 @@ public:
 
 private:
     bool valid_device(DWORD id) const { return hardware_ && id == active_external_id_; }
-    bool activate_locked() {
-        if (!hardware_ || hardware_failed_) return false;
-        if (hardware_->output || hardware_->g29) return true;
-        try {
-            if (!hardware_->g29_path.empty()) {
-                auto g29 = std::make_unique<G29Output>(hardware_->g29_path);
-                g29->send(stop_all());
-                g29->send(disable_autocenter());
-                hardware_->g29 = std::move(g29);
-            } else {
-                hardware_->writer_lock = std::make_unique<WriterLock>();
-                hardware_->transport = std::make_unique<HidTransport>(hardware_->info, Access::write);
-                auto output = std::make_unique<OutputSession>(*hardware_->transport);
-                output->initialize();
-                hardware_->output = std::move(output);
-            }
-            last_.fill(std::nullopt);
-            return true;
-        } catch (...) {
-            trace(L"opening the wheel for force feedback failed; FFB is off until the game reinitialises it");
-            hardware_failed_ = true;
-            hardware_->output.reset();
-            hardware_->g29.reset();
-            hardware_->transport.reset();
-            hardware_->writer_lock.reset();
-            return false;
-        }
+    // The game wants forces. The worker thread opens the wheel: it owns the
+    // writer lock, which must be taken and released on one thread.
+    void request_output_locked() {
+        want_output_ = true;
+        wake_.notify_one();
     }
     HRESULT start_locked(DWORD handle, DWORD count, bool solo) {
         const auto found = effects_.find(handle);
@@ -728,45 +753,95 @@ private:
         if (best_damper) desired[2] = condition_command(*best_damper);
         if (best_friction) desired[3] = condition_command(*best_friction);
     }
+    // Called with the lock held; returns with it held. Closes the wheel on this
+    // (the worker) thread and schedules a reopen, instead of leaving force
+    // feedback off for the rest of the session.
+    void drop_connection(std::unique_lock<std::mutex>& lock, const wchar_t* reason) {
+        trace(L"%ls; retrying in %lld ms", reason, static_cast<long long>(reconnect_interval.count()));
+        Connection closing = std::move(hardware_->connection);
+        hardware_->connection = Connection{};
+        hardware_failed_ = true;
+        retry_at_ = Clock::now() + reconnect_interval;
+        last_.fill(std::nullopt);
+        lock.unlock();
+        close_connection(closing);
+        lock.lock();
+    }
     void worker() noexcept {
         std::unique_lock lock(mutex_);
         while (!quitting_) {
+            if (want_output_ && hardware_ && !hardware_->connection && Clock::now() >= retry_at_) {
+                const DeviceInfo info = hardware_->info;
+                const std::wstring g29_path = hardware_->g29_path;
+                lock.unlock();
+                Connection opened;
+                bool ok = false;
+                try { opened = open_connection(info, g29_path); ok = true; }
+                catch (const std::exception& error) {
+                    trace(L"opening the wheel for force feedback failed (%hs); retrying in %lld ms",
+                          error.what(), static_cast<long long>(reconnect_interval.count()));
+                }
+                catch (...) {
+                    trace(L"opening the wheel for force feedback failed; retrying in %lld ms",
+                          static_cast<long long>(reconnect_interval.count()));
+                }
+                lock.lock();
+                if (ok && !quitting_) {
+                    if (hardware_failed_) trace(L"wheel reopened; force feedback restored");
+                    hardware_->connection = std::move(opened);
+                    hardware_failed_ = false;
+                    last_.fill(std::nullopt);
+                } else {
+                    if (!ok) hardware_failed_ = true;
+                    retry_at_ = Clock::now() + reconnect_interval;
+                    if (ok) { lock.unlock(); close_connection(opened); lock.lock(); }
+                }
+            }
+            const bool connected = hardware_ && hardware_->connection;
             // Live "Maximum rotation" change from the tray (SET_RANGE only, so
             // running forces and wheel centre are undisturbed). Applied on this
-            // thread, which already owns the output endpoint.
-            if (pending_range_ && hardware_ && hardware_->transport && !hardware_failed_) {
+            // thread, which owns the output endpoint.
+            if (connected && pending_range_ && hardware_->connection.transport) {
                 const int degrees = *pending_range_;
                 pending_range_.reset();
-                auto* transport = hardware_->transport.get();
+                auto* transport = hardware_->connection.transport.get();
                 lock.unlock();
                 bool failed = false;
                 try { transport->send(set_range(degrees)); }
                 catch (...) { failed = true; }
                 lock.lock();
-                if (failed) hardware_failed_ = true;
+                if (failed) drop_connection(lock, L"range write failed");
             }
-            std::array<std::optional<Command>, 4> desired;
-            build_commands(Clock::now(), desired);
-            for (unsigned slot = 0; slot < desired.size() && !hardware_failed_; ++slot) {
-                if (desired[slot] == last_[slot]) continue;
-                auto command = desired[slot].value_or(stop_force_slot(slot));
-                if (desired[slot] && last_[slot])
-                    command[0] = static_cast<std::uint8_t>((command[0] & 0xf0u) | 0x0cu);
-                auto* transport = hardware_ && hardware_->output ? hardware_->transport.get() : nullptr;
-                auto* g29 = hardware_ && hardware_->g29 ? hardware_->g29.get() : nullptr;
-                lock.unlock();
-                try {
-                    if (transport) transport->send(command);
-                    else if (g29) g29->send(command);
+            if (hardware_ && hardware_->connection) {
+                std::array<std::optional<Command>, 4> desired;
+                build_commands(Clock::now(), desired);
+                for (unsigned slot = 0; slot < desired.size(); ++slot) {
+                    if (desired[slot] == last_[slot]) continue;
+                    auto command = desired[slot].value_or(stop_force_slot(slot));
+                    if (desired[slot] && last_[slot])
+                        command[0] = static_cast<std::uint8_t>((command[0] & 0xf0u) | 0x0cu);
+                    auto* transport = hardware_->connection.output ? hardware_->connection.transport.get() : nullptr;
+                    auto* g29 = hardware_->connection.g29.get();
+                    lock.unlock();
+                    bool failed = false;
+                    try {
+                        if (transport) transport->send(command);
+                        else if (g29) g29->send(command);
+                    }
+                    catch (...) { failed = true; }
+                    lock.lock();
+                    if (failed) { drop_connection(lock, L"HID write failed"); break; }
+                    last_[slot] = desired[slot];
                 }
-                catch (...) {
-                    trace(L"HID write failed; FFB is off until the game reinitialises it");
-                    lock.lock(); hardware_failed_ = true; break;
-                }
-                lock.lock();
-                last_[slot] = desired[slot];
             }
             wake_.wait_for(lock, std::chrono::milliseconds(4));
+        }
+        // Release the wheel on the thread that opened it.
+        if (hardware_ && hardware_->connection) {
+            Connection closing = std::move(hardware_->connection);
+            hardware_->connection = Connection{};
+            lock.unlock();
+            close_connection(closing);
         }
     }
     void shutdown() noexcept {
@@ -784,12 +859,8 @@ private:
             hardware = std::move(hardware_);
             active_external_id_ = std::numeric_limits<DWORD>::max();
         }
-        if (hardware && hardware->output) {
-            try { hardware->output->finish(); } catch (...) {}
-        }
-        if (hardware && hardware->g29) {
-            try { hardware->g29->send(stop_all()); hardware->g29->send(disable_autocenter()); } catch (...) {}
-        }
+        // The worker closed the connection before exiting. If DeviceID failed
+        // before the worker started, nothing was opened.
     }
 
     std::atomic<long> refs_{1};
@@ -808,7 +879,9 @@ private:
     bool stopped_{true};
     bool paused_{};
     bool actuators_{true};
-    bool hardware_failed_{};
+    bool hardware_failed_{};             // last open or write failed; the worker retries
+    bool want_output_{};                 // the game has played an effect or sent a command
+    Clock::time_point retry_at_{};       // earliest next attempt to open the wheel
     Clock::time_point paused_at_{};
 };
 
