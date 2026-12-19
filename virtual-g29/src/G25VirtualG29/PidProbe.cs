@@ -105,10 +105,17 @@ static partial class Program
         using var ffbScope = ffb;
 
         var reports = new PidReportLogger(log, wheel, skipConstantForce: ffb != null);
+        var handlerErrors = 0;
         wheel.OutputReceived += (_, packet) =>
         {
-            ffb?.Handle(packet);
+            // Log first: a failure in the force-feedback path must not hide the report.
             reports.Enqueue(packet);
+            try { ffb?.Handle(packet); }
+            catch (Exception ex)
+            {
+                if (Interlocked.Increment(ref handlerErrors) <= 5)
+                    log.Line($"ERROR handling report 0x{packet.ReportId:X2}: {ex}");
+            }
         };
 
         // Pool and state the driver serves to pid.dll's feature reads. The
@@ -205,7 +212,7 @@ static partial class Program
                 .OrderBy(o => o.Usage == 0x30 ? 0 : 1)
                 .ToList();
             Console.WriteLine($"Force-feedback actuators: {string.Join(", ", actuators.Select(a => $"{a.Name}@{a.Offset}"))}");
-            if (actuators.Count == 0) return Fail("The device reports no force-feedback actuator.");
+            if (!actuators.Any(a => a.Usage == 0x30)) return Fail("The X axis (the wheel) is not a force-feedback actuator.");
 
             var effects = joystick.GetEffects();
             Console.WriteLine($"Effects: {string.Join(", ", effects.Select(e => e.Name))}");
@@ -222,7 +229,11 @@ static partial class Program
                 Envelope = null,
                 Parameters = new ConstantForce { Magnitude = 0 },
             };
-            parameters.SetAxes(new[] { actuators[0].Offset }, new[] { -1 });
+            // Axes are named by offset in the device's *data format* (SharpDX's
+            // Joystick sets c_dfDIJoystick2, where X is 0), not by the native
+            // offsets GetObjects lists (there X is 4, which the data format
+            // reads as Y). LMU names X this way too.
+            parameters.SetAxes(new[] { (int)JoystickOffset.X }, new[] { -1 });
 
             using var effect = new Effect(joystick, EffectGuid.ConstantForce, parameters);
             effect.Start(1);
