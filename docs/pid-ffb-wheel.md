@@ -115,7 +115,7 @@ strength 100%), so lower LMU's FFB strength if it feels clipped.
 - [x] Device renamed "G25 PID Wheel" (was "(probe)"): rebind once.
 - [x] Tray remembers the mode (`VirtualWheelOn`) and turns it back on at
       login once the G25 is ready.
-- [ ] Validate the tray / service flow on the test PC.
+- [x] Validate the tray / service flow on the test PC.
       - [x] PID Wheel Mode from the tray: service runs pid-wheel, LMU with EAC
             drives it (7.5 min, 400 updates/s, ~330 G25 writes/s), tray
             rotation (540 deg) applied at start.
@@ -126,8 +126,9 @@ strength 100%), so lower LMU's FFB strength if it feels clipped.
 - [x] Docs (virtual-g29/README.md).
 - [x] Installer stops a running bridge before replacing files and starts it
       again afterwards (was: "DeleteFile failed; code 5" on clrjit.dll).
+      Validated: installing over a running PID Wheel Mode works.
 - [x] Device name also written to the user's hive (the service runs as
-      SYSTEM; LMU kept showing the old "G25 PID Wheel (probe)").
+      SYSTEM; LMU kept showing the old "G25 PID Wheel (probe)"). Validated.
 
 ## Risks and unknowns
 
