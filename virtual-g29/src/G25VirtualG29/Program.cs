@@ -35,6 +35,12 @@ static partial class Program
                 _ => Fail($"Unknown command: {command}")
             };
         }
+        catch (ArgumentException ex)
+        {
+            // Bad command-line arguments: the message is enough.
+            Console.Error.WriteLine(ex.Message);
+            return 2;
+        }
         catch (Exception ex)
         {
             Console.Error.WriteLine(ex);

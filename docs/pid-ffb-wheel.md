@@ -1,6 +1,6 @@
 # Virtual PID force-feedback wheel (EAC-compatible FFB)
 
-Status: **Phase 0 passed; Phase 1 next**.
+Status: **Phase 1 works in Le Mans Ultimate with EAC** (`pid-wheel`); Phase 2/3 next.
 
 ## Why
 
@@ -81,14 +81,23 @@ Findings for Phase 1:
   GetObjects(ForceFeedbackActuator) filter does not find them).
 
 ### Phase 1: constant force (enough for LMU)
-- [ ] Move force synthesis out of `g25ff.dll` into a shared library (libg25 C
-      API) so the bridge can call it.
-- [ ] PID effect table in the bridge: Create New Effect, Block Load, Set Effect,
-      Set Constant Force, Effect Operation, Block Free, Device Control, Device Gain.
-- [ ] Output loop: build the G25 constant-force slot from the table, send only
-      on change (as g25ff does).
-- [ ] Input: map G25 axes and buttons into the virtual wheel's input report.
-- [ ] Per-second stats as in g25ff (update rate, gaps, writes, clipping).
+- [x] libg25 0.2.0 `g25_cmd_constant_force`. (Full synthesis stays in
+      `g25ff.dll` until Phase 2 needs it in the bridge.)
+- [x] PID effect table in the bridge (`PidForceFeedback`): Set Effect, Set
+      Constant Force, Effect Operation, Block Free, Device Control, Device
+      Gain. Create New Effect / Block Load are answered by the HIDMaestro driver.
+- [x] Output loop: G25 slot-0 constant force from the playing constant
+      effects, written only when the 8-bit level changes plus a 1 s refresh.
+- [x] Input: G25 axes and buttons forwarded to the virtual wheel.
+- [x] Per-second stats (game updates, G25 writes, force range).
+- [x] Sign: `pid-test --push` turns the wheel right both through `g25ff.dll`
+      (`--g25`) and through `pid-wheel`; default matches, `--invert-ffb` flips.
+
+Result (2026-12-19): LMU launched through Steam with EAC, steering bound to
+the virtual wheel, `pid-wheel` at full gain: force feedback felt good. About
+4 minutes driving: 400 game updates/s, median 320 G25 writes/s, force over the
+full range; LMU's own output reached +-100% in 45 of 228 seconds (in-game
+strength 100%), so lower LMU's FFB strength if it feels clipped.
 
 ### Phase 2: full effect set
 - [ ] Ramp, periodic, envelope, spring, damper, friction, inertia.
