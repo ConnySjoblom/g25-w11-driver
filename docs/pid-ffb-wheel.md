@@ -1,0 +1,91 @@
+# Virtual PID force-feedback wheel (EAC-compatible FFB)
+
+Status: **planning**.
+
+## Why
+
+Easy Anti-Cheat refuses to load the unsigned `g25ff.dll` into protected games.
+Le Mans Ultimate with EAC never calls the driver (no `DeviceID` in DebugView),
+and CreateEffect then fails with `E_NOTIMPL`. Started without EAC (offline),
+the same DLL drives the wheel cleanly: one constant-force effect, 400 updates/s,
+gaps of about 4 ms.
+
+The virtual G29 add-on does not help on its own. A local game drives it through
+`g25ff.dll` too (`Register-G29FF.ps1`), so EAC blocks it the same way.
+
+## Idea
+
+Windows ships a generic force-feedback effect driver, `pid.dll`, signed by
+Microsoft. DirectInput uses it for any HID device whose report descriptor
+contains a USB HID PID (Physical Interface Device, usage page 0x0F) collection.
+That is how MOZA, Simucube and OpenFFBoard bases work without a vendor DLL in
+the game.
+
+So present the G25 to games as a virtual PID wheel, and translate PID reports
+into G25 commands in the bridge service, outside the game process:
+
+```
+game --DirectInput--> pid.dll (Microsoft, signed: the only FFB code in the game)
+                          |  PID output and feature reports
+                          v
+               virtual PID wheel (HIDMaestro, UMDF)
+                          |  OutputReceived / feature requests
+                          v
+        bridge service (own process)
+          - PID effect table: create / set / start / stop / free, gain, device control
+          - force synthesis (shared with g25ff: constant, ramp, periodic, conditions)
+          - G25 7-byte commands over HID --> physical G25 (046D:C299)
+          - G25 input (wheel, pedals, buttons, shifter) --> virtual wheel input report
+        HidHide hides the physical G25 from games, so they see one wheel
+```
+
+## What exists
+
+- The virtual G29 bridge: reads the G25, feeds a HIDMaestro device, hides the G25
+  with HidHide, forwards output reports to the G25 (`G25ForceFeedbackRelay`).
+- HIDMaestro 1.7.3 exposes PID FFB support: `HidDescriptorBuilder.AddPidFfbBlock`,
+  `BuildMinimumViablePidFfbBlock`, `PublishPidBlockLoad`, `WritePidPool`,
+  `CreateNewEffectReportId` / `BlockLoadReportId`, and notes that `pid.dll`
+  needs a Joystick (usage 0x04) top-level collection, not Gamepad.
+- Force synthesis and G25 command encoding in `src/directinput` and
+  `src/protocol` (lg4ff port).
+
+## Plan
+
+### Phase 0: feasibility (no translation yet)
+- [ ] Read HIDMaestro's PID API (docs and examples, else decompile the
+      signatures) and confirm block-load and pool replies are dynamic.
+- [ ] Bridge mode `pid-probe`: create a Joystick + PID virtual wheel, log every
+      output and feature report, forward nothing.
+- [ ] `g25tool directinput-test constant` against the virtual wheel: effect
+      created, reports logged.
+- [ ] Le Mans Ultimate **with EAC**: wheel listed, FFB reports arrive.
+      Go / no-go.
+
+### Phase 1: constant force (enough for LMU)
+- [ ] Move force synthesis out of `g25ff.dll` into a shared library (libg25 C
+      API) so the bridge can call it.
+- [ ] PID effect table in the bridge: Create New Effect, Block Load, Set Effect,
+      Set Constant Force, Effect Operation, Block Free, Device Control, Device Gain.
+- [ ] Output loop: build the G25 constant-force slot from the table, send only
+      on change (as g25ff does).
+- [ ] Input: map G25 axes and buttons into the virtual wheel's input report.
+- [ ] Per-second stats as in g25ff (update rate, gaps, writes, clipping).
+
+### Phase 2: full effect set
+- [ ] Ramp, periodic, envelope, spring, damper, friction, inertia.
+- [ ] Map conditions to the G25 hardware slots (as g25ff does).
+
+### Phase 3: packaging
+- [ ] Service and tray mode switch (G29 / PID), installer, cleanup.
+- [ ] Docs, validation notes.
+
+## Risks and unknowns
+
+1. HIDMaestro's UMDF driver is signed with a locally trusted test certificate.
+   It never loads into the game, so EAC is not expected to care, but this is
+   unverified until the Phase 0 LMU test.
+2. Games see a generic wheel (no built-in controller profile), so bindings are
+   manual.
+3. HIDMaestro's PID support depth: only its symbol names are known so far.
+4. Added latency of one process hop, expected 1-2 ms.
