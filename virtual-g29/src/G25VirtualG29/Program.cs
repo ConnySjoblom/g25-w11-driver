@@ -6,7 +6,7 @@ using SharpDX.DirectInput;
 
 namespace G25VirtualG29;
 
-static class Program
+static partial class Program
 {
     // Signalled by Ctrl+C, --stop-event, or --duration. PumpG25 loops on it.
     static readonly CancellationTokenSource Shutdown = new();
@@ -28,6 +28,8 @@ static class Program
                 "install-driver" => InstallDriverOnly(),
                 "hidhide-revert" => HidHideRevert(),
                 "cleanup" => Cleanup(),
+                "pid-probe" => PidProbe(rest),
+                "pid-test" => PidTest(rest),
                 "help" or "--help" or "-h" => Help(),
                 _ => Fail($"Unknown command: {command}")
             };
@@ -50,6 +52,9 @@ static class Program
         Console.WriteLine("  bridge [options]        Create a virtual Logitech G29 and feed it from the G25");
         Console.WriteLine("  install-driver          Install/refresh the HIDMaestro driver, then exit");
         Console.WriteLine("  cleanup                 Remove HIDMaestro virtual devices");
+        Console.WriteLine("  pid-probe [options]     Virtual HID PID wheel (1209:0001); log game FFB reports, send nothing to the G25");
+        Console.WriteLine("                          options: bridge options plus --log <path> (default: Desktop)");
+        Console.WriteLine("  pid-test [--seconds N]  Play a streamed constant force on the pid-probe wheel via DirectInput");
         Console.WriteLine();
         Console.WriteLine("Bridge options:");
         Console.WriteLine("  --profile <id>          HIDMaestro profile, default logitech-g29-usbip");

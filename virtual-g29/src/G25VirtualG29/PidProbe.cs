@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Phase 0 of docs/pid-ffb-wheel.md: a virtual HID PID wheel that games drive
+// through Windows' own pid.dll, with every force-feedback report logged and
+// nothing sent to the G25. Answers whether a game (Le Mans Ultimate with Easy
+// Anti-Cheat) creates effects on such a device and what it sends.
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using HIDMaestro;
+using SharpDX.DirectInput;
+
+namespace G25VirtualG29;
+
+static partial class Program
+{
+    // pid.codes test VID/PID (1209:0001 is reserved for private testing).
+    const ushort PidWheelVendorId = 0x1209;
+    const ushort PidWheelProductId = 0x0001;
+    const string PidWheelName = "G25 PID Wheel (probe)";
+
+    static int PidProbe(string[] args)
+    {
+        if (!IsAdministrator())
+            return Fail("pid-probe must run as Administrator because HIDMaestro creates a virtual HID device.");
+
+        string? logPath = null;
+        var rest = new List<string>();
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i].Equals("--log", StringComparison.OrdinalIgnoreCase)) logPath = RequireValue(args, ref i, "--log");
+            else rest.Add(args[i]);
+        }
+        var options = ParseOptions(rest.ToArray());
+        logPath ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            $"g25-pid-probe-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+
+        RegisterShutdownSignals(options);
+        using var log = new ProbeLog(logPath);
+        log.Line($"{PidWheelName}: log {logPath}");
+
+        using var ctx = new HMContext();
+        if (options.InstallDriver)
+        {
+            log.Line("Installing or refreshing the HIDMaestro driver (--install-driver)...");
+            ctx.InstallDriver();
+        }
+
+        // Joystick top-level collection: pid.dll's effect enumerator crashes on
+        // a Gamepad TLC (HIDMaestro AddPidFfbBlock). X is the wheel and the
+        // first force-feedback axis; Y/Z/Rz carry clutch/accelerator/brake.
+        var descriptor = new HidDescriptorBuilder()
+            .Joystick()
+            .AddAxis(HMAxis.X, bits: 16)
+            .AddAxis(HMAxis.Y, bits: 16)
+            .AddAxis(HMAxis.Z, bits: 16)
+            .AddAxis(HMAxis.Rz, bits: 16)
+            .AddButtons(24)
+            .AddHat()
+            .AddPidFfbBlock();
+
+        var profile = new HMProfileBuilder()
+            .Id("g25-pid-wheel-probe")
+            .Name(PidWheelName)
+            .Vendor("g25-w11-driver")
+            .Vid(PidWheelVendorId)
+            .Pid(PidWheelProductId)
+            .ProductString(PidWheelName)
+            .ManufacturerString("g25-w11-driver")
+            .Type("wheel")
+            .Connection("usb")
+            .FromDescriptorBuilder(descriptor)
+            .Build();
+
+        log.Line($"Creating virtual wheel {PidWheelVendorId:X4}:{PidWheelProductId:X4}...");
+        using var wheel = ctx.CreateController(profile);
+        ctx.FinalizeNames();
+        log.Line($"Virtual wheel created (backend {profile.Backend}).");
+
+        var reports = new PidReportLogger(log, wheel);
+        wheel.OutputReceived += (_, packet) => reports.Enqueue(packet);
+
+        // Pool and state the driver serves to pid.dll's feature reads. The
+        // driver allocates effect block indexes itself on Create New Effect.
+        wheel.PublishPidPool(ramPoolSize: 0xFFFF, simultaneousEffectsMax: 40,
+                             deviceManagedPool: false, sharedParameterBlocks: false);
+        wheel.PublishPidState(effectBlockIndex: 0,
+                              flags: PidStateFlags.ActuatorsEnabled | PidStateFlags.ActuatorPower);
+
+        // Hide the physical G25 so games bind the virtual wheel only.
+        using var hidHide = options.HideLocalG25 ? HidHide.Cloak(Environment.ProcessPath ?? "") : null;
+
+        log.Line("Live. Nothing is sent to the G25 in this mode: the wheel will not move.");
+        log.Line("Test: run 'g25-virtual-g29 pid-test' in a second terminal, or start the game. Ctrl+C stops.");
+
+        G25Source? source = null;
+        try { source = G25Source.Open(TimeSpan.FromSeconds(10)); log.Line($"Forwarding input from {source.Name}"); }
+        catch (Exception ex) { log.Line($"No G25 input ({ex.Message}); the virtual wheel stays centred."); }
+
+        using (source)
+        {
+            if (source != null)
+                return PumpG25(wheel, source, null, options, printEveryFrame: false);
+
+            var idle = new HMGamepadState
+            {
+                Axes = new Dictionary<HMAxis, float> { [HMAxis.X] = 0.5f, [HMAxis.Y] = 0f, [HMAxis.Z] = 0f, [HMAxis.Rz] = 0f },
+                Hat = HMHat.None,
+            };
+            var deadline = options.DurationSeconds > 0 ? DateTime.UtcNow.AddSeconds(options.DurationSeconds) : DateTime.MaxValue;
+            while (!Shutdown.IsCancellationRequested && DateTime.UtcNow < deadline)
+            {
+                wheel.SubmitState(in idle);
+                Shutdown.Token.WaitHandle.WaitOne(20);
+            }
+            return 0;
+        }
+    }
+
+    // Plays a constant force on the probe wheel through DirectInput, the way
+    // Le Mans Ultimate does: one effect, magnitude updated at 400 Hz with
+    // DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART. Runs as a normal user.
+    static int PidTest(string[] args)
+    {
+        var seconds = 5;
+        for (var i = 0; i < args.Length - 1; i++)
+            if (args[i] is "--seconds" && int.TryParse(args[i + 1], out var n)) seconds = Math.Clamp(n, 1, 60);
+
+        using var di = new DirectInput();
+        var device = di.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.ForceFeedback)
+            .FirstOrDefault(d => ProductMatches(d.ProductGuid, PidWheelVendorId, PidWheelProductId));
+        if (device == null)
+        {
+            Console.Error.WriteLine("No force-feedback DirectInput device 1209:0001 found. Is 'pid-probe' running?");
+            foreach (var d in di.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.AllDevices))
+                Console.Error.WriteLine($"  seen: {d.InstanceName} ({d.ProductGuid})");
+            return 1;
+        }
+        Console.WriteLine($"Device: {device.InstanceName} ({device.ProductGuid})");
+
+        var window = CreateHiddenWindow();
+        try
+        {
+            using var joystick = new Joystick(di, device.InstanceGuid);
+            joystick.SetCooperativeLevel(window, CooperativeLevel.Exclusive | CooperativeLevel.Background);
+            joystick.Acquire();
+
+            var actuators = joystick.GetObjects(DeviceObjectTypeFlags.ForceFeedbackActuator);
+            Console.WriteLine($"Force-feedback actuators: {string.Join(", ", actuators.Select(a => $"{a.Name}@{a.Offset}"))}");
+            if (actuators.Count == 0) return Fail("The device reports no force-feedback actuator.");
+
+            var effects = joystick.GetEffects();
+            Console.WriteLine($"Effects: {string.Join(", ", effects.Select(e => e.Name))}");
+
+            var parameters = new EffectParameters
+            {
+                Flags = EffectFlags.Cartesian | EffectFlags.ObjectOffsets,
+                Duration = -1,                 // INFINITE
+                Gain = 10000,
+                SamplePeriod = 0,
+                StartDelay = 0,
+                TriggerButton = -1,            // DIEB_NOTRIGGER
+                TriggerRepeatInterval = 0,
+                Envelope = null,
+                Parameters = new ConstantForce { Magnitude = 0 },
+            };
+            parameters.SetAxes(new[] { actuators[0].Offset }, new[] { -1 });
+
+            using var effect = new Effect(joystick, EffectGuid.ConstantForce, parameters);
+            effect.Start(1);
+            Console.WriteLine($"Effect created and started. Streaming a 0.5 Hz sine at 400 Hz for {seconds} s...");
+
+            var sw = Stopwatch.StartNew();
+            var updates = 0;
+            var next = 0.0;
+            while (sw.Elapsed.TotalSeconds < seconds)
+            {
+                var t = sw.Elapsed.TotalSeconds;
+                ((ConstantForce)parameters.Parameters).Magnitude = (int)Math.Round(5000 * Math.Sin(2 * Math.PI * 0.5 * t));
+                effect.SetParameters(parameters, EffectParameterFlags.TypeSpecificParameters | EffectParameterFlags.NoRestart);
+                updates++;
+                next += 2.5;                   // ms
+                var wait = next - sw.Elapsed.TotalMilliseconds;
+                if (wait > 1) Thread.Sleep((int)wait);
+            }
+            effect.Stop();
+            joystick.Unacquire();
+            Console.WriteLine($"Done: {updates} updates. Check the pid-probe log for what arrived.");
+            return 0;
+        }
+        catch (SharpDX.SharpDXException ex)
+        {
+            Console.Error.WriteLine($"DirectInput failed: 0x{ex.HResult:X8} {ex.Descriptor.ApiCode} {ex.Message}");
+            return 1;
+        }
+        finally
+        {
+            DestroyWindow(window);
+        }
+    }
+
+    // A DirectInput product GUID starts with PID << 16 | VID.
+    static bool ProductMatches(Guid product, ushort vid, ushort pid)
+    {
+        var data1 = BitConverter.ToUInt32(product.ToByteArray(), 0);
+        return data1 == ((uint)pid << 16 | vid);
+    }
+
+    // The console window may belong to another process (Windows Terminal), which
+    // makes exclusive Acquire fail, so use a hidden window of our own.
+    static IntPtr CreateHiddenWindow()
+    {
+        var hwnd = CreateWindowExW(0, "STATIC", "g25-pid-test", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (hwnd == IntPtr.Zero) throw new InvalidOperationException($"CreateWindowEx failed: {Marshal.GetLastWin32Error()}");
+        return hwnd;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateWindowExW(int exStyle, string className, string windowName, int style,
+        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+
+    [DllImport("user32.dll")]
+    static extern bool DestroyWindow(IntPtr hwnd);
+}
+
+/// <summary>Timestamped lines to the console and a log file.</summary>
+sealed class ProbeLog : IDisposable
+{
+    private readonly StreamWriter _file;
+    private readonly object _gate = new();
+
+    public ProbeLog(string path)
+    {
+        _file = new StreamWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read),
+            new UTF8Encoding(false)) { AutoFlush = true };
+    }
+
+    public void Line(string message)
+    {
+        var line = $"{DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)} {message}";
+        lock (_gate)
+        {
+            Console.WriteLine(line);
+            _file.WriteLine(line);
+        }
+    }
+
+    public void Dispose() => _file.Dispose();
+}
+
+/// <summary>
+/// Decodes the PID reports pid.dll sends (report layout from HIDMaestro's
+/// MinimumViablePidFfbBlock; Data excludes the report ID). The driver callback
+/// only enqueues; a logger thread decodes and writes. Every report kind is
+/// logged in full for its first lines each second, then summarised.
+/// </summary>
+sealed class PidReportLogger
+{
+    private const int FullLinesPerSecond = 5;
+
+    private readonly ProbeLog _log;
+    private readonly HMController _wheel;
+    private readonly BlockingCollection<(HMOutputPacket Packet, long Ticks)> _queue = new(new ConcurrentQueue<(HMOutputPacket, long)>(), 100_000);
+    private readonly Dictionary<string, Window> _windows = new();
+    private long _windowStart = Stopwatch.GetTimestamp();
+
+    private sealed class Window
+    {
+        public int Count;
+        public int MinMagnitude = int.MaxValue;
+        public int MaxMagnitude = int.MinValue;
+        public string Last = "";
+    }
+
+    public PidReportLogger(ProbeLog log, HMController wheel)
+    {
+        _log = log;
+        _wheel = wheel;
+        new Thread(Run) { IsBackground = true, Name = "PID report logger" }.Start();
+    }
+
+    public void Enqueue(HMOutputPacket packet)
+    {
+        // Copy: the packet's memory may be reused after the callback returns.
+        var copy = new HMOutputPacket(packet.Source, packet.ReportId, packet.Data.ToArray(), packet.SeqNo);
+        if (!_queue.TryAdd((copy, Stopwatch.GetTimestamp())))
+            _log.Line("WARNING: PID report queue full, dropping");
+    }
+
+    private void Run()
+    {
+        while (true)
+        {
+            if (_queue.TryTake(out var item, 200)) Handle(item.Packet);
+            if (Stopwatch.GetElapsedTime(_windowStart) >= TimeSpan.FromSeconds(1)) Flush();
+        }
+    }
+
+    private void Handle(HMOutputPacket packet)
+    {
+        var (name, detail, magnitude) = Decode(packet);
+        if (!_windows.TryGetValue(name, out var window)) _windows[name] = window = new Window();
+        window.Count++;
+        if (magnitude is int m)
+        {
+            window.MinMagnitude = Math.Min(window.MinMagnitude, m);
+            window.MaxMagnitude = Math.Max(window.MaxMagnitude, m);
+        }
+        var line = $"{packet.Source} 0x{packet.ReportId:X2} {name}: {detail} [{Convert.ToHexString(packet.Data.Span)}]";
+        window.Last = line;
+        if (window.Count <= FullLinesPerSecond) _log.Line(line);
+
+        // pid.dll reads the Block Load report right after Create New Effect;
+        // show which effect block the driver handed out.
+        if (packet.Source == HMOutputSource.HidFeature && packet.ReportId == 0x11)
+        {
+            var load = _wheel.GetCurrentPidBlockLoad();
+            _log.Line($"  -> Block Load: effect block {load.EffectBlockIndex}, {load.LoadStatus}, RAM free {load.RAMPoolAvailable}");
+        }
+    }
+
+    private void Flush()
+    {
+        var elapsed = Stopwatch.GetElapsedTime(_windowStart);
+        _windowStart = Stopwatch.GetTimestamp();
+        foreach (var (name, window) in _windows)
+        {
+            if (window.Count > FullLinesPerSecond)
+            {
+                var range = window.MinMagnitude <= window.MaxMagnitude
+                    ? $" magnitude {window.MinMagnitude}..{window.MaxMagnitude}" : "";
+                _log.Line($"  summary {elapsed.TotalMilliseconds:0}ms {name}: {window.Count} reports{range}; last {window.Last}");
+            }
+        }
+        _windows.Clear();
+    }
+
+    private static readonly string[] EffectTypes =
+        { "?", "constant", "ramp", "square", "sine", "triangle", "sawtooth up", "sawtooth down",
+          "spring", "damper", "inertia", "friction", "custom" };
+
+    private static string EffectType(byte value) => value < EffectTypes.Length ? EffectTypes[value] : $"type {value}";
+
+    private static (string Name, string Detail, int? Magnitude) Decode(HMOutputPacket packet)
+    {
+        var d = packet.Data.Span;
+        short S16(int at) => d.Length >= at + 2 ? (short)(d[at] | d[at + 1] << 8) : (short)0;
+        ushort U16(int at) => d.Length >= at + 2 ? (ushort)(d[at] | d[at + 1] << 8) : (ushort)0;
+        byte U8(int at) => d.Length > at ? d[at] : (byte)0;
+
+        if (packet.Source == HMOutputSource.HidFeature && packet.ReportId == 0x11)
+            return ("Create New Effect", $"{EffectType(U8(0))}, byte count {U16(1) & 0x3FF}", null);
+        if (packet.Source == HMOutputSource.HidFeatureRead)
+            return ($"Feature read", $"report 0x{packet.ReportId:X2}", null);
+        if (packet.Source != HMOutputSource.HidOutput)
+            return ($"{packet.Source}", $"report 0x{packet.ReportId:X2}", null);
+
+        switch (packet.ReportId)
+        {
+        case 0x11:
+            // EBI, type, duration, trigger repeat, sample period, start delay (ms),
+            // gain, trigger button, axes/direction enable bits, direction X, Y.
+            return ("Set Effect",
+                $"block {U8(0)} {EffectType(U8(1))} duration {U16(2)} start delay {U16(8)} gain {U8(10)} " +
+                $"trigger {U8(11)} enable 0x{U8(12):X2} direction {U16(13)},{U16(15)}", null);
+        case 0x12:
+            return ("Set Envelope", $"block {U8(0)} attack {U16(1)} fade {U16(3)}", null);
+        case 0x13:
+            return ("Set Condition", $"block {U8(0)} axis {U8(1) & 0x0F} centre {S16(2)} +coef {S16(4)} -coef {S16(6)} " +
+                                     $"+sat {U16(8)} -sat {U16(10)} deadband {U16(12)}", null);
+        case 0x14:
+            return ("Set Periodic", $"block {U8(0)} magnitude {U16(1)} offset {S16(3)} phase {U16(5)}", U16(1));
+        case 0x15:
+            return ("Set Constant Force", $"block {U8(0)} magnitude {S16(1)}", S16(1));
+        case 0x16:
+            return ("Set Ramp Force", $"block {U8(0)} start {S16(1)} end {S16(3)}", null);
+        case 0x1A:
+            var op = U8(1) switch { 1 => "start", 2 => "start solo", 3 => "stop", var x => $"op {x}" };
+            return ("Effect Operation", $"block {U8(0)} {op} loops {U8(2)}", null);
+        case 0x1B:
+            return ("Block Free", $"block {U8(0)}", null);
+        case 0x1C:
+            var control = U8(0) switch
+            {
+                1 => "enable actuators", 2 => "disable actuators", 3 => "stop all effects",
+                4 => "reset", 5 => "pause", 6 => "continue", var x => $"control {x}",
+            };
+            return ("Device Control", control, null);
+        case 0x1D:
+            return ("Device Gain", $"{U8(0)}/255", null);
+        default:
+            return ($"Output 0x{packet.ReportId:X2}", $"{d.Length} bytes", null);
+        }
+    }
+}
