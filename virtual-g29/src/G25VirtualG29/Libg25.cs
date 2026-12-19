@@ -42,6 +42,9 @@ static partial class Libg25
     [LibraryImport(Dll, EntryPoint = "g25_cmd_set_range")]
     private static partial int g25_cmd_set_range(int degrees, Span<byte> out8);
 
+    [LibraryImport(Dll, EntryPoint = "g25_cmd_constant_force")]
+    private static partial void g25_cmd_constant_force(int force, Span<byte> out8);
+
     [LibraryImport(Dll, EntryPoint = "g25_ffb_translate")]
     private static partial int g25_ffb_translate(int mode, ReadOnlySpan<byte> input, int inLen, Span<byte> output, int outCap);
 
@@ -58,6 +61,8 @@ static partial class Libg25
     public static byte[] NativeMode() { var b = new byte[8]; g25_cmd_native_mode(b); return b; }
     public static byte[] StopAll() { var b = new byte[8]; g25_cmd_stop_all(b); return b; }
     public static byte[] DisableAutocenter() { var b = new byte[8]; g25_cmd_disable_autocenter(b); return b; }
+    /// <summary>Slot-0 constant force, -32768..32767 (libg25 0.2.0+).</summary>
+    public static byte[] ConstantForce(int force) { var b = new byte[8]; g25_cmd_constant_force(force, b); return b; }
 
     /// <summary>SET_RANGE report (8 bytes) for 40..900 degrees, or null if out of range.</summary>
     public static byte[]? SetRange(int degrees)

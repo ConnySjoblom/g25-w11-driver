@@ -50,7 +50,12 @@ sealed partial class BridgeWorker(
             var cfg = Config.Load();
             var tray = TrayRotation();
             var wheelRange = tray.Degrees ?? cfg.WheelRangeDegrees;
-            var args = string.Join(' ', BuildArgs(cfg, wheelRange, stopEventName, tray.Sid));
+            // The tray's "VirtualWheel" choice wins over config.json's Mode.
+            var mode = (tray.Mode ?? cfg.Mode).Equals("pid", StringComparison.OrdinalIgnoreCase) ? "pid" : "g29";
+            status.Update(s => s.Mode = mode);
+            var args = string.Join(' ', mode == "pid"
+                ? BuildPidArgs(cfg, wheelRange, stopEventName, tray.Sid)
+                : BuildArgs(cfg, wheelRange, stopEventName, tray.Sid));
             log.LogInformation("starting bridge: {Args}", args);
 
             using var proc = new Process
@@ -158,7 +163,51 @@ sealed partial class BridgeWorker(
         if (!cfg.ForwardHat) yield return "--no-hat";
     }
 
-    private readonly record struct TrayInfo(string? Sid, int? Degrees);
+    // pid-wheel: a virtual HID PID wheel that local games (including ones with
+    // Easy Anti-Cheat) drive through Windows' own pid.dll (docs/pid-ffb-wheel.md).
+    private static IEnumerable<string> BuildPidArgs(Config cfg, int wheelRange, string stopEventName, string? userSid)
+    {
+        yield return "pid-wheel";
+        yield return "--wheel-range";
+        yield return wheelRange.ToString(CultureInfo.InvariantCulture);
+        yield return "--stop-event";
+        yield return stopEventName;
+        if (!string.IsNullOrEmpty(userSid))
+        {
+            yield return "--user-sid";
+            yield return userSid;
+        }
+        if (cfg.Log)
+        {
+            yield return "--log";
+            yield return Quote(PidLogPath());
+        }
+        if (cfg.FfbGainPercent != 100)
+        {
+            yield return "--ffb-gain";
+            yield return Math.Clamp(cfg.FfbGainPercent, 0, 200).ToString(CultureInfo.InvariantCulture);
+        }
+        if (cfg.InvertFfb) yield return "--invert-ffb";
+        if (cfg.InstallDriver) yield return "--install-driver";
+        if (cfg.InvertBrake) yield return "--invert-brake";
+        if (cfg.InvertClutch) yield return "--invert-clutch";
+        if (cfg.InvertAccelerator) yield return "--invert-accelerator";
+        if (!cfg.HideLocalG25) yield return "--no-hide-g25";
+        if (!cfg.ForwardButtons) yield return "--no-buttons";
+        if (!cfg.ForwardHat) yield return "--no-hat";
+    }
+
+    private static string Quote(string value) => value.Contains(' ') ? $"\"{value}\"" : value;
+
+    // %ProgramData%\g25vg29\pid-wheel.log, rewritten on every start.
+    private static string PidLogPath()
+    {
+        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "g25vg29");
+        Directory.CreateDirectory(dir);
+        return Path.Combine(dir, "pid-wheel.log");
+    }
+
+    private readonly record struct TrayInfo(string? Sid, int? Degrees, string? Mode = null);
 
     // The tray writes the user's chosen wheel range to HKCU\Software\g25-driver
     // \Rotation. The service runs as SYSTEM, so read it from HKEY_USERS. Returns
@@ -194,7 +243,9 @@ sealed partial class BridgeWorker(
                     if (key == null) continue;
                     var deg = key.GetValue("Rotation") is int r && r is 180 or 360 or 540 or 900 ? r : (int?)null;
                     if (deg is int d) log.LogInformation("using tray wheel range {Deg} deg (user {Sid})", d, sid);
-                    return new TrayInfo(sid, deg);
+                    var mode = key.GetValue("VirtualWheel") as string;
+                    if (mode != null) log.LogInformation("tray virtual wheel mode {Mode}", mode);
+                    return new TrayInfo(sid, deg, mode);
                 }
                 catch { /* not this hive */ }
             }
@@ -257,6 +308,12 @@ sealed partial class BridgeWorker(
     private sealed record Config
     {
         public string Profile { get; init; } = "logitech-g29-usbip";
+        // "g29" (virtual G29, GeForce NOW) or "pid" (virtual PID wheel, local games).
+        public string Mode { get; init; } = "g29";
+        public int FfbGainPercent { get; init; } = 100;
+        public bool InvertFfb { get; init; }
+        // Write %ProgramData%\g25vg29\pid-wheel.log (PID mode). Off by default.
+        public bool Log { get; init; }
         public int WheelRangeDegrees { get; init; } = 900;
         public bool InstallDriver { get; init; }
         public bool InvertBrake { get; init; }

@@ -194,6 +194,10 @@ int run(const Options& options) {
 }
 }
 int main(int argc, char** argv) {
+    // Flush every write. Output buffered past the last explicit flush was
+    // intermittently lost at exit when stdout is a pipe (x86 CI:
+    // cli_dry_run_and_arguments saw test-ffb stop after its banner, exit 0).
+    std::cout << std::unitbuf;
     try { return run(parse(argc, argv)); }
     catch (const std::invalid_argument& error) { std::cerr << "Argument error: " << error.what() << '\n'; return 2; }
     catch (const std::exception& error) { std::cerr << "Error: " << error.what() << '\n'; return 1; }

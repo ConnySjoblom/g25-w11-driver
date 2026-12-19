@@ -12,7 +12,7 @@ jobs:
   nightly:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Build x64
@@ -30,18 +30,22 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           $version = "nightly-$env:GITHUB_RUN_NUMBER"
           .\scripts\Package-Release.ps1 -Version $version -Build64 dist\stage-x64\bin -Build32 dist\stage-x86\bin
           .\scripts\Generate-Changelog.ps1 -Version $version -OutputPath dist\CHANGELOG.md
       - name: Build installer
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           choco install innosetup --no-progress -y
           $env:G25_VERSION = "nightly-$env:GITHUB_RUN_NUMBER"
           $env:G25_PACKAGE_DIR = (Resolve-Path "dist\g25-w11-driver-$env:G25_VERSION").Path
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\g25-w11-driver.iss
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: g25-w11-driver-nightly
           path: |
@@ -53,14 +57,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           git tag -f nightly $env:GITHUB_SHA
           git push -f origin nightly
           $assets = @(
             "dist/g25-w11-driver-nightly-$env:GITHUB_RUN_NUMBER.zip",
             "dist/g25-w11-driver-nightly-$env:GITHUB_RUN_NUMBER-setup.exe"
           )
+          # Expected to fail when the release does not exist yet.
+          $PSNativeCommandUseErrorActionPreference = $false
           gh release view nightly *> $null
-          if ($LASTEXITCODE -ne 0) {
+          $exists = $LASTEXITCODE -eq 0
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $exists) {
             gh release create nightly $assets --target $env:GITHUB_SHA --title "Nightly build" --notes-file dist\CHANGELOG.md --prerelease
           } else {
             gh release edit nightly --target $env:GITHUB_SHA --title "Nightly build" --notes-file dist\CHANGELOG.md --prerelease

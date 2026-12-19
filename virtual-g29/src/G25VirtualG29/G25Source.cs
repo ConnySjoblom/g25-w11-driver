@@ -66,6 +66,7 @@ sealed class G25Source : IDisposable
     {
         var timeout = waitForDevice ?? TimeSpan.Zero;
         var deadline = DateTime.UtcNow + timeout;
+        var nextNativeSwitch = DateTime.MinValue;
         do
         {
             var stream = TryAcquireStream();
@@ -76,6 +77,15 @@ sealed class G25Source : IDisposable
                 catch { name = "Logitech G25"; }
                 return new G25Source(stream, name);
             }
+            // A re-enumerated G25 (replug, or the restart that attaches HidHide)
+            // comes back in compatibility mode. The tray switches it to native
+            // mode, but may not be running; do it here too.
+            if (DateTime.UtcNow >= nextNativeSwitch)
+            {
+                nextNativeSwitch = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+                if (TrySwitchToNativeMode())
+                    Console.WriteLine("G25 found in compatibility mode (046D:C294); switched it to native mode.");
+            }
             if (DateTime.UtcNow < deadline) Thread.Sleep(250);
         } while (DateTime.UtcNow < deadline);
 
@@ -83,6 +93,29 @@ sealed class G25Source : IDisposable
             "No native physical G25 HID input found (expected 046D:C299 with 12-byte input and 8-byte output reports). "
             + "If Logitech G HUB is running it may have taken the wheel into compatibility mode (046D:C294); "
             + "switch it back to native mode (g25tool native, or replug).");
+    }
+
+    private const int G25CompatibilityProductId = 0xC294;
+
+    // Sends the native-mode command to a G25 in compatibility mode. True if a
+    // write went out (the wheel then re-enumerates as 046D:C299).
+    private static bool TrySwitchToNativeMode()
+    {
+        foreach (var device in DeviceList.Local.GetHidDevices(LogitechVendorId, G25CompatibilityProductId))
+        {
+            if (device.GetMaxOutputReportLength() < 8) continue;
+            try
+            {
+                using var stream = device.Open();
+                stream.Write(Libg25.NativeMode());
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Could not switch the G25 to native mode: {ex.Message}");
+            }
+        }
+        return false;
     }
 
     // Re-acquire the G25 after a USB re-enumeration. Returns false if the device
@@ -115,12 +148,30 @@ sealed class G25Source : IDisposable
     /// </summary>
     public G25Frame WaitFrame(int timeoutMs)
     {
-        if (!_firstFrame.IsSet && !_firstFrame.Wait(TimeSpan.FromSeconds(2)))
-            throw new TimeoutException("No input report received from the physical G25 within two seconds.");
+        if (!_firstFrame.IsSet)
+        {
+            // The G25 may not report until something changes (a wheel at rest,
+            // or a handle opened while HidHide re-attaches). Keep the virtual
+            // wheel centred with pedals released instead of giving up.
+            if (!_firstFrame.Wait(timeoutMs))
+            {
+                if (!_warnedNoInput && DateTime.UtcNow - _opened > TimeSpan.FromSeconds(2))
+                {
+                    _warnedNoInput = true;
+                    Console.WriteLine("No input report from the G25 yet; holding the wheel centred. Turn the wheel or press a pedal.");
+                }
+                return Idle;
+            }
+        }
         _frameReady.WaitOne(timeoutMs);
         if (_failure != null) throw new IOException("Physical G25 input reader stopped.", _failure);
         return Volatile.Read(ref _latest)!;
     }
+
+    // Centred wheel, pedals released (the G25 reports a released pedal as 1.0).
+    private static readonly G25Frame Idle = new(0.5f, 1f, 1f, 1f, 0, -1);
+    private readonly DateTime _opened = DateTime.UtcNow;
+    private bool _warnedNoInput;
 
     private void ReadLoop()
     {

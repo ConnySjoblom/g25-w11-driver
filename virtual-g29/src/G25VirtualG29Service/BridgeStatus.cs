@@ -27,6 +27,7 @@ sealed class BridgeStatus
     public sealed class Snapshot
     {
         [JsonPropertyName("state")] public string State { get; set; } = "stopped";
+        [JsonPropertyName("mode")] public string Mode { get; set; } = "g29";
         [JsonPropertyName("virtualDevice")] public string? VirtualDevice { get; set; }
         [JsonPropertyName("ffbActive")] public bool FfbActive { get; set; }
         [JsonPropertyName("wheel")] public double Wheel { get; set; }

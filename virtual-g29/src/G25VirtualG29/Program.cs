@@ -6,7 +6,7 @@ using SharpDX.DirectInput;
 
 namespace G25VirtualG29;
 
-static class Program
+static partial class Program
 {
     // Signalled by Ctrl+C, --stop-event, or --duration. PumpG25 loops on it.
     static readonly CancellationTokenSource Shutdown = new();
@@ -28,9 +28,18 @@ static class Program
                 "install-driver" => InstallDriverOnly(),
                 "hidhide-revert" => HidHideRevert(),
                 "cleanup" => Cleanup(),
+                "pid-probe" => PidProbe(rest),
+                "pid-wheel" => PidWheel(rest),
+                "pid-test" => PidTest(rest),
                 "help" or "--help" or "-h" => Help(),
                 _ => Fail($"Unknown command: {command}")
             };
+        }
+        catch (ArgumentException ex)
+        {
+            // Bad command-line arguments: the message is enough.
+            Console.Error.WriteLine(ex.Message);
+            return 2;
         }
         catch (Exception ex)
         {
@@ -50,6 +59,15 @@ static class Program
         Console.WriteLine("  bridge [options]        Create a virtual Logitech G29 and feed it from the G25");
         Console.WriteLine("  install-driver          Install/refresh the HIDMaestro driver, then exit");
         Console.WriteLine("  cleanup                 Remove HIDMaestro virtual devices");
+        Console.WriteLine("  pid-probe [options]     Virtual HID PID wheel (1209:0001); log game FFB reports, send nothing to the G25");
+        Console.WriteLine("                          options: bridge options plus --log <path> (default: Desktop)");
+        Console.WriteLine("  pid-wheel [options]     Virtual HID PID wheel that plays game force feedback on the G25");
+        Console.WriteLine("                          (also takes the bridge options, e.g. --wheel-range, --log <path>)");
+        Console.WriteLine("                          --ffb-gain <0..200>  overall strength in percent (default 100)");
+        Console.WriteLine("                          --invert-ffb         flip the force direction");
+        Console.WriteLine("  pid-test [--seconds N]  Play a streamed constant force on the pid-probe wheel via DirectInput");
+        Console.WriteLine("                          --push [M]  hold magnitude M (default 3000) instead of a sine");
+        Console.WriteLine("                          --g25       use the real G25 (through g25ff.dll) instead");
         Console.WriteLine();
         Console.WriteLine("Bridge options:");
         Console.WriteLine("  --profile <id>          HIDMaestro profile, default logitech-g29-usbip");
@@ -362,7 +380,8 @@ static class Program
         }
     }
 
-    static int PumpG25(HMController? target, G25Source source, G25ForceFeedbackRelay? ffb, BridgeOptions options, bool printEveryFrame)
+    static int PumpG25(HMController? target, G25Source source, G25ForceFeedbackRelay? ffb, BridgeOptions options, bool printEveryFrame,
+                       Func<long>? ffbCounter = null)
     {
         var axes = new Dictionary<HMAxis, float>
         {
@@ -409,7 +428,7 @@ static class Program
             if (printEveryFrame || sec != lastPrint)
             {
                 lastPrint = sec;
-                var ffbHz = ffb?.TakeReceivedDelta() ?? 0;
+                var ffbHz = ffb?.TakeReceivedDelta() ?? ffbCounter?.Invoke() ?? 0;
                 var inHz = submits;
                 submits = 0;
                 Console.WriteLine($"wheel={axes[HMAxis.X]:0.000} accel={axes[HMAxis.Z]:0.000} brake={axes[HMAxis.Rz]:0.000} clutch={axes[HMAxis.Y]:0.000} buttons=0x{(uint)state.Buttons:X} hat={state.Hat} inHz={inHz} ffbHz={ffbHz}");

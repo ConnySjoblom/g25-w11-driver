@@ -15,6 +15,7 @@ struct Status {
     RunState run{RunState::stopped};
     bool ffb_active{false};
     bool wheel_lost{false};   // service running but the physical G25 stopped responding
+    bool pid_mode{false};     // the running worker is the PID wheel, not the virtual G29
     std::wstring detail;      // short line for the menu, e.g. "On" / "Off" / "Starting..."
 };
 

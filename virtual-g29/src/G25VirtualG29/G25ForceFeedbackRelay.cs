@@ -82,7 +82,7 @@ sealed class G25ForceFeedbackRelay : IDisposable
         Console.WriteLine($"Wheel range: {degrees} deg");
     }
 
-    private static HidStream? TryAcquireStream()
+    internal static HidStream? TryAcquireStream()
     {
         foreach (var device in DeviceList.Local.GetHidDevices(LogitechVendorId, G25NativeProductId))
         {

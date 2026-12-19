@@ -20,6 +20,31 @@ Packaging plan: [../docs/virtual-g29-plugin.md](../docs/virtual-g29-plugin.md).
 > for local FFB - the core g25-driver installed. FFB translation for conditions
 > beyond constant force is not yet protocol-accurate (`docs/ffb-protocol.md`).
 
+## PID Wheel Mode (local games with anti-cheat)
+
+Games protected by Easy Anti-Cheat (Le Mans Ultimate) refuse to load the
+unsigned `g25ff.dll`, so neither the G25 nor the virtual G29 gets force
+feedback in them. **PID Wheel Mode** presents the G25 as a generic USB HID PID
+force-feedback wheel ("G25 PID Wheel", `1209:0001`). Games drive it through
+Windows' own signed `pid.dll`, and the bridge plays the effects on the G25
+outside the game process. Confirmed in Le Mans Ultimate with EAC.
+
+- Turn it on from the tray: **PID Wheel Mode (local games, works with
+  anti-cheat)**. G29 Mode (GeForce NOW) is the other entry; picking one stops
+  the other. The choice is stored as `HKCU\Software\g25-driver\VirtualWheel`.
+- Bind steering, pedals and buttons to **G25 PID Wheel** in the game (once).
+- Constant force only for now (all LMU uses); other effect types are Phase 2.
+- `%ProgramData%\g25vg29\config.json` options: `"Mode": "pid"` (default
+  `"g29"`, used when the tray has not chosen), `"FfbGainPercent"` (0..200,
+  default 100), `"InvertFfb"`, and `"Log": true` to write
+  `%ProgramData%\g25vg29\pid-wheel.log` (off by default; rewritten each start).
+  The service reads the file each time the mode starts.
+- By hand, as Administrator: `g25-virtual-g29.exe pid-wheel [--ffb-gain N]
+  [--invert-ffb] [--log <path>]`; `pid-test --push [M]` checks the force
+  direction.
+
+Design and test notes: [../docs/pid-ffb-wheel.md](../docs/pid-ffb-wheel.md).
+
 ## How it works
 
 ```

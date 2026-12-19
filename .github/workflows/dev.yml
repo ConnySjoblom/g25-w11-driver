@@ -9,15 +9,17 @@ jobs:
   dev:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
       - name: Resolve version
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
           "G25_VERSION=dev-$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Build x64
@@ -35,11 +37,15 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           .\scripts\Package-Release.ps1 -Version $env:G25_VERSION -Build64 dist\stage-x64\bin -Build32 dist\stage-x86\bin
           .\scripts\Generate-Changelog.ps1 -Version $env:G25_VERSION -OutputPath dist\CHANGELOG.md
       - name: Publish Virtual G29 payload
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           $libg25 = (Resolve-Path "dist\stage-x64\bin\libg25.dll").Path
           $payload = "dist\virtual-g29"
           dotnet publish virtual-g29\src\G25VirtualG29\G25VirtualG29.csproj -c Release -r win-x64 --self-contained -o $payload "-p:Libg25Dll=$libg25"
@@ -48,6 +54,8 @@ jobs:
       - name: Build installers
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           choco install innosetup --no-progress -y
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           $env:G25_PACKAGE_DIR = (Resolve-Path "dist\g25-w11-driver-$env:G25_VERSION").Path
@@ -55,7 +63,7 @@ jobs:
           $env:G25_VG29_PAYLOAD_DIR = (Resolve-Path "dist\virtual-g29").Path
           & $iscc installer\g25-virtual-g29.iss
       - name: Upload dev artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: g25-w11-driver-${{ env.G25_VERSION }}
           path: |

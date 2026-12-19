@@ -1,4 +1,4 @@
 LIBRARY "g25ff"
 EXPORTS
-    DllCanUnloadNow
-    DllGetClassObject
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE

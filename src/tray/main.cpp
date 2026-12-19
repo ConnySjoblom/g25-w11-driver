@@ -16,7 +16,9 @@ constexpr UINT timer_id = 1;
 constexpr UINT icon_id = 1;
 constexpr UINT cmd_rotation_base = 100;
 constexpr UINT cmd_exit = 301;
-constexpr UINT cmd_vg29_toggle = 302;
+constexpr UINT cmd_vg29_toggle = 302;      // G29 mode
+constexpr UINT cmd_pid_toggle = 303;       // PID wheel mode
+constexpr UINT restart_timer_id = 2;
 constexpr int rotations[]{180, 360, 540, 900};
 UINT taskbar_created{};
 NOTIFYICONDATAW icon{};
@@ -26,6 +28,9 @@ std::wstring applied_path;
 std::wstring pending_path;
 int applied_rotation{};
 bool g25_present{};   // a physical G25 was enumerable at the last check (hidden by HidHide in G29 mode)
+bool start_when_stopped{};
+bool resume_at_login{};      // the last session left a mode on: start it once the G25 is ready   // switching modes: start the service again once it has stopped
+int restart_polls{};
 enum class ApplyResult { complete, retry, retry_slow };
 
 void add_icon(HWND window) {
@@ -58,8 +63,9 @@ ApplyResult apply_to_wheel() {
                 const auto vs = vg29::status();
                 const bool up = vs.run == vg29::RunState::running || vs.run == vg29::RunState::starting;
                 if (up) {
-                    if (vs.wheel_lost) status = L"G29 mode - G25 disconnected";
-                    else status = L"G29 mode active - " + std::to_wstring(settings.rotation) + L" deg";
+                    const std::wstring name = vs.pid_mode ? L"PID wheel mode" : L"G29 mode";
+                    if (vs.wheel_lost) status = name + L" - G25 disconnected";
+                    else status = name + L" active - " + std::to_wstring(settings.rotation) + L" deg";
                 }
             }
             applied_path.clear();
@@ -116,7 +122,17 @@ ApplyResult apply_to_wheel() {
 }
 
 void apply_or_retry(HWND window) {
-    switch (apply_to_wheel()) {
+    const auto result = apply_to_wheel();
+    // Turn the remembered mode back on once the G25 is in native mode and set up.
+    if (resume_at_login && result == ApplyResult::complete && g25_present) {
+        resume_at_login = false;
+        if (vg29::status().run == vg29::RunState::stopped) {
+            vg29::start();
+            SetTimer(window, timer_id, 2000, nullptr);
+            return;
+        }
+    }
+    switch (result) {
     case ApplyResult::retry:      SetTimer(window, timer_id, 1000, nullptr); break;
     case ApplyResult::retry_slow: SetTimer(window, timer_id, 4000, nullptr); break; // e.g. wheel held by a game
     case ApplyResult::complete:   KillTimer(window, timer_id); break;
@@ -132,10 +148,17 @@ void show_menu(HWND window) {
 
     const bool vg29_installed = vg29::presence() == vg29::Presence::installed;
     bool vg29_on = false;
+    bool pid_on = false;
     if (vg29_installed) {
         const auto vg29_status = vg29::status();
-        vg29_on = vg29_status.run == vg29::RunState::running ||
-                  vg29_status.run == vg29::RunState::starting;
+        const bool up = vg29_status.run == vg29::RunState::running ||
+                        vg29_status.run == vg29::RunState::starting || start_when_stopped;
+        // The running worker's mode comes from the service; while it is still
+        // starting (no status yet) fall back to the mode we asked for.
+        const bool pid = vg29_status.run == vg29::RunState::running && !start_when_stopped
+            ? vg29_status.pid_mode : settings.virtual_wheel == VirtualWheel::pid;
+        pid_on = up && pid;
+        vg29_on = up && !pid;
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -149,9 +172,13 @@ void show_menu(HWND window) {
     if (vg29_installed) {
         // Starting G29 mode without a G25 just churns the service (worker can't
         // find the wheel, gives up after retries). Block it until one is plugged.
-        const bool blocked = !vg29_on && !g25_present;
+        const bool any_on = vg29_on || pid_on;
+        const bool blocked = !any_on && !g25_present;
+        AppendMenuW(menu, MF_STRING | (pid_on ? MF_CHECKED : 0) | (blocked ? MF_GRAYED : 0),
+                    cmd_pid_toggle, blocked ? L"PID Wheel Mode (connect the G25 first)"
+                                            : L"PID Wheel Mode (local games, works with anti-cheat)");
         AppendMenuW(menu, MF_STRING | (vg29_on ? MF_CHECKED : 0) | (blocked ? MF_GRAYED : 0),
-                    cmd_vg29_toggle, blocked ? L"G29 Mode (connect the G25 first)" : L"G29 Mode");
+                    cmd_vg29_toggle, blocked ? L"G29 Mode (connect the G25 first)" : L"G29 Mode (GeForce NOW)");
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -168,11 +195,26 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     switch (message) {
     case WM_CREATE:
         settings = read_user_settings();
+        resume_at_login = settings.virtual_wheel_on && vg29::presence() == vg29::Presence::installed;
         add_icon(window);
         PostMessageW(window, WM_TIMER, timer_id, 0);
         return 0;
     case WM_TIMER:
         if (wparam == timer_id) apply_or_retry(window);
+        if (wparam == restart_timer_id) {
+            // Mode switch: wait for the old worker to stop, then start the new one.
+            const auto st = vg29::status();
+            if (st.run == vg29::RunState::stopped) {
+                KillTimer(window, restart_timer_id);
+                start_when_stopped = false;
+                vg29::start();
+                SetTimer(window, timer_id, 2000, nullptr);
+            } else if (++restart_polls > 60) {   // 30 s
+                KillTimer(window, restart_timer_id);
+                start_when_stopped = false;
+                status = L"Could not switch modes: the service did not stop";
+            }
+        }
         return 0;
     case WM_DEVICECHANGE:
         applied_path.clear();
@@ -197,14 +239,31 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             // holder - g25ff.dll locally, or the bridge worker in G29 mode -
             // watches this registry value and applies SET_RANGE live. Do NOT
             // bounce the g25vg29 service; that drops the virtual G29 mid-game.
-        } else if (command == cmd_vg29_toggle) {
+        } else if (command == cmd_vg29_toggle || command == cmd_pid_toggle) {
+            const auto wanted = command == cmd_pid_toggle ? VirtualWheel::pid : VirtualWheel::g29;
             const auto st = vg29::status();
-            if (st.run == vg29::RunState::running || st.run == vg29::RunState::starting)
-                vg29::stop();
-            else if (g25_present)
-                vg29::start();
-            else
-                status = L"Connect the G25 before enabling G29 mode";
+            const bool up = st.run == vg29::RunState::running || st.run == vg29::RunState::starting;
+            const auto running_mode = st.run == vg29::RunState::running
+                ? (st.pid_mode ? VirtualWheel::pid : VirtualWheel::g29) : settings.virtual_wheel;
+            if (up && running_mode == wanted) {
+                vg29::stop();                         // clicking the checked mode turns it off
+                settings.virtual_wheel_on = false;
+                (void)write_user_settings(settings);
+            } else if (!up && !g25_present) {
+                status = L"Connect the G25 before enabling a virtual wheel";
+            } else {
+                settings.virtual_wheel = wanted;
+                settings.virtual_wheel_on = true;     // turned back on at the next login
+                (void)write_user_settings(settings);  // the service reads it at start
+                if (up) {
+                    vg29::stop();
+                    start_when_stopped = true;
+                    restart_polls = 0;
+                    SetTimer(window, restart_timer_id, 500, nullptr);
+                } else {
+                    vg29::start();
+                }
+            }
             // The wheel comes and goes as the bridge cloaks/uncloaks it; refresh
             // the status line even if no device broadcast arrives.
             SetTimer(window, timer_id, 2000, nullptr);
@@ -215,6 +274,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     case WM_DESTROY:
         KillTimer(window, timer_id);
+        KillTimer(window, restart_timer_id);
         Shell_NotifyIconW(NIM_DELETE, &icon);
         PostQuitMessage(0);
         return 0;
