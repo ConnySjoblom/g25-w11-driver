@@ -1,6 +1,6 @@
 # Virtual PID force-feedback wheel (EAC-compatible FFB)
 
-Status: **Phase 0 (feasibility) in progress**.
+Status: **Phase 0 passed; Phase 1 next**.
 
 ## Why
 
@@ -61,10 +61,24 @@ game --DirectInput--> pid.dll (Microsoft, signed: the only FFB code in the game)
       every report on `OutputReceived`. `AddPidFfbBlock` needs a Joystick TLC.
 - [x] Bridge mode `pid-probe`: create a Joystick + PID virtual wheel (1209:0001),
       log every output and feature report, forward nothing.
-- [ ] `pid-test` (DirectInput constant force streamed at 400 Hz, like LMU)
+- [x] `pid-test` (DirectInput constant force streamed at 400 Hz, like LMU)
       against the virtual wheel: effect created, reports logged.
-- [ ] Le Mans Ultimate **with EAC**: wheel listed, FFB reports arrive.
-      Go / no-go.
+- [x] Le Mans Ultimate (launched through Steam): wheel listed and bound,
+      FFB reports arrive. Device reset + gain 255, Set Effect (constant,
+      duration infinite, gain 255, direction 8191 = 90 deg on the first axis),
+      Effect Operation start solo with loop count 255, then Set Constant Force
+      at 400 Hz with magnitudes over the full -10000..10000 range; stop and
+      reset on leaving the car. **Go.**
+
+Findings for Phase 1:
+- Set Constant Force arrives with effect block index 0 while the effect was
+  created as block 1; map it to the playing constant effect.
+- Direction comes as a PID polar value (0..32767 over 360 deg); 8191 is
+  90 deg, the +X axis. Work out the sign convention against a known push.
+- The G25 may send no input report until it moves; the bridge now holds the
+  virtual wheel centred until the first report.
+- DirectInput flags X and Y as actuators (SharpDX's
+  GetObjects(ForceFeedbackActuator) filter does not find them).
 
 ### Phase 1: constant force (enough for LMU)
 - [ ] Move force synthesis out of `g25ff.dll` into a shared library (libg25 C
