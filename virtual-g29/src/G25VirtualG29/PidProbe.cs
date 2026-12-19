@@ -153,7 +153,7 @@ static partial class Program
                               $"buttons={joystick.Capabilities.ButtonCount} povs={joystick.Capabilities.PovCount}");
             foreach (var o in joystick.GetObjects())
                 Console.WriteLine($"  object {o.Name,-14} offset={o.Offset,-4} type={o.ObjectId.Flags} " +
-                                  $"usage={o.UsagePage:X2}/{o.Usage:X2} aspect={o.Aspect} ffmax={o.ForceResolution}");
+                                  $"usage={o.UsagePage:X2}/{o.Usage:X2} aspect={o.Aspect}");
             var actuators = joystick.GetObjects(DeviceObjectTypeFlags.ForceFeedbackActuator);
             Console.WriteLine($"Force-feedback actuators: {string.Join(", ", actuators.Select(a => $"{a.Name}@{a.Offset}"))}");
             if (actuators.Count == 0)
