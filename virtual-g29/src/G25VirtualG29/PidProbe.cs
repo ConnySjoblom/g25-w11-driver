@@ -154,14 +154,14 @@ static partial class Program
             foreach (var o in joystick.GetObjects())
                 Console.WriteLine($"  object {o.Name,-14} offset={o.Offset,-4} type={o.ObjectId.Flags} " +
                                   $"usage={o.UsagePage:X2}/{o.Usage:X2} aspect={o.Aspect}");
-            var actuators = joystick.GetObjects(DeviceObjectTypeFlags.ForceFeedbackActuator);
+            // GetObjects(ForceFeedbackActuator) comes back empty although the
+            // objects carry the flag, so filter here. Prefer X, the wheel.
+            var actuators = joystick.GetObjects()
+                .Where(o => o.ObjectId.Flags.HasFlag(DeviceObjectTypeFlags.ForceFeedbackActuator))
+                .OrderBy(o => o.Usage == 0x30 ? 0 : 1)
+                .ToList();
             Console.WriteLine($"Force-feedback actuators: {string.Join(", ", actuators.Select(a => $"{a.Name}@{a.Offset}"))}");
-            if (actuators.Count == 0)
-            {
-                actuators = joystick.GetObjects(DeviceObjectTypeFlags.AbsoluteAxis);
-                if (actuators.Count == 0) return Fail("The device reports no axis at all.");
-                Console.WriteLine($"No actuator flagged; trying the first axis ({actuators[0].Name}) anyway.");
-            }
+            if (actuators.Count == 0) return Fail("The device reports no force-feedback actuator.");
 
             var effects = joystick.GetEffects();
             Console.WriteLine($"Effects: {string.Join(", ", effects.Select(e => e.Name))}");

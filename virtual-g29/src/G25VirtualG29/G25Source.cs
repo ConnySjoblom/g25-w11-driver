@@ -148,12 +148,30 @@ sealed class G25Source : IDisposable
     /// </summary>
     public G25Frame WaitFrame(int timeoutMs)
     {
-        if (!_firstFrame.IsSet && !_firstFrame.Wait(TimeSpan.FromSeconds(2)))
-            throw new TimeoutException("No input report received from the physical G25 within two seconds.");
+        if (!_firstFrame.IsSet)
+        {
+            // The G25 may not report until something changes (a wheel at rest,
+            // or a handle opened while HidHide re-attaches). Keep the virtual
+            // wheel centred with pedals released instead of giving up.
+            if (!_firstFrame.Wait(timeoutMs))
+            {
+                if (!_warnedNoInput && DateTime.UtcNow - _opened > TimeSpan.FromSeconds(2))
+                {
+                    _warnedNoInput = true;
+                    Console.WriteLine("No input report from the G25 yet; holding the wheel centred. Turn the wheel or press a pedal.");
+                }
+                return Idle;
+            }
+        }
         _frameReady.WaitOne(timeoutMs);
         if (_failure != null) throw new IOException("Physical G25 input reader stopped.", _failure);
         return Volatile.Read(ref _latest)!;
     }
+
+    // Centred wheel, pedals released (the G25 reports a released pedal as 1.0).
+    private static readonly G25Frame Idle = new(0.5f, 1f, 1f, 1f, 0, -1);
+    private readonly DateTime _opened = DateTime.UtcNow;
+    private bool _warnedNoInput;
 
     private void ReadLoop()
     {
