@@ -1,6 +1,6 @@
 # Virtual PID force-feedback wheel (EAC-compatible FFB)
 
-Status: **planning**.
+Status: **Phase 0 (feasibility) in progress**.
 
 ## Why
 
@@ -53,12 +53,16 @@ game --DirectInput--> pid.dll (Microsoft, signed: the only FFB code in the game)
 ## Plan
 
 ### Phase 0: feasibility (no translation yet)
-- [ ] Read HIDMaestro's PID API (docs and examples, else decompile the
-      signatures) and confirm block-load and pool replies are dynamic.
-- [ ] Bridge mode `pid-probe`: create a Joystick + PID virtual wheel, log every
-      output and feature report, forward nothing.
-- [ ] `g25tool directinput-test constant` against the virtual wheel: effect
-      created, reports logged.
+- [x] Read HIDMaestro's PID API (source at hifihedgehog/HIDMaestro, tag
+      v1.7.3, the vendored version). The UMDF driver allocates effect block
+      indexes itself inside the Create New Effect feature write (since
+      v1.1.37) and serves Block Load / Pool / State from a shared section the
+      bridge publishes (`PublishPidPool`, `PublishPidState`); the bridge sees
+      every report on `OutputReceived`. `AddPidFfbBlock` needs a Joystick TLC.
+- [x] Bridge mode `pid-probe`: create a Joystick + PID virtual wheel (1209:0001),
+      log every output and feature report, forward nothing.
+- [ ] `pid-test` (DirectInput constant force streamed at 400 Hz, like LMU)
+      against the virtual wheel: effect created, reports logged.
 - [ ] Le Mans Ultimate **with EAC**: wheel listed, FFB reports arrive.
       Go / no-go.
 
