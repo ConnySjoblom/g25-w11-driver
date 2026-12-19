@@ -17,12 +17,14 @@ jobs:
           fetch-depth: 0
       - name: Build x64
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # a failing build or test fails the step
           cmake --preset vs2022-x64
           cmake --build --preset release --parallel
           ctest --preset release
           cmake --install build/vs2022-x64 --config Release --prefix dist/stage-x64
       - name: Build x86
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # a failing build or test fails the step
           cmake --preset vs2022-x86
           cmake --build --preset release-x86 --parallel
           ctest --preset release-x86

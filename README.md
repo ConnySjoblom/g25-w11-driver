@@ -94,8 +94,13 @@ See [docs/validation.md](docs/validation.md) for a full before/after.
 > 2. Copy this line, paste it in, press Enter:
 >
 > ```powershell
-> powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\g25ff\scripts\Block-GHubWinUsb.ps1"
+> powershell -ExecutionPolicy Bypass -File "C:\Program Files\G25 Virtual G29\Block-GHubWinUsb.ps1"
 > ```
+>
+> Without the Virtual G29 bridge installed, the script is in your own profile
+> instead: `C:\Users\<your user name>\AppData\Local\g25ff\scripts\Block-GHubWinUsb.ps1`
+> (type your user name: `$env:LOCALAPPDATA` points at the admin's profile
+> when Windows asks for an administrator password).
 >
 > A G HUB update puts the driver back, so you may have to do this again.
 >

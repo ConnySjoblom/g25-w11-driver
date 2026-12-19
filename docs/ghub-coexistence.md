@@ -40,7 +40,7 @@ Remove `logi_win_usb.inf` from the driver store:
 
 ```powershell
 # elevated (Terminal as administrator)
-powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\g25ff\scripts\Block-GHubWinUsb.ps1"
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\G25 Virtual G29\Block-GHubWinUsb.ps1"
 ```
 
 It stops G HUB, `pnputil /delete-driver`s the `logi_win_usb.inf` package,

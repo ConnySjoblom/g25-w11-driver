@@ -25,9 +25,18 @@ static class ServiceInstall
     public static int Install()
     {
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("ProcessPath");
-        int rc;
-        rc = Sc($"create {ServiceName} binPath= \"\\\"{exe}\\\" run\" start= demand DisplayName= \"{DisplayName}\"");
-        if (rc != 0 && rc != 1073) return Fail("create", rc);       // 1073 = already exists
+        var binPath = $"binPath= \"\\\"{exe}\\\" run\"";
+        int rc = 0;
+        // 1072 = marked for deletion: an uninstall moments ago, with a handle
+        // (services.msc, the tray) still open. Wait for SCM to finish removing it.
+        for (var attempt = 0; attempt < 30; attempt++)
+        {
+            rc = Sc($"create {ServiceName} {binPath} start= demand DisplayName= \"{DisplayName}\"", quiet: true);
+            if (rc != 1072) break;
+            Thread.Sleep(1000);
+        }
+        if (rc == 1073) rc = Sc($"config {ServiceName} {binPath} start= demand");   // already exists: keep its path current
+        if (rc != 0) return Fail("create", rc);
         Sc($"description {ServiceName} \"Supervises the Virtual G29 wheel bridge. On-demand; started by G25 Control.\"");
         Sc($"failure {ServiceName} reset= 300 actions= restart/5000/restart/15000/\"\"/0");
         rc = Sc($"sdset {ServiceName} \"{Sddl}\"");
@@ -39,10 +48,45 @@ static class ServiceInstall
     public static int Uninstall()
     {
         Sc($"stop {ServiceName}", quiet: true);                      // ok if already stopped / absent
+        // Let it finish stopping (the bridge reverts HidHide and stops the
+        // wheel on the way out) before the files go away.
+        WaitFor(() => !QueryOutput().Contains("STOP_PENDING", StringComparison.Ordinal) &&
+                      !QueryOutput().Contains("RUNNING", StringComparison.Ordinal), TimeSpan.FromSeconds(30));
         var rc = Sc($"delete {ServiceName}");
-        if (rc != 0 && rc != 1060) return Fail("delete", rc);        // 1060 = not installed
-        Console.WriteLine($"{ServiceName} removed.");
+        if (rc != 0 && rc != 1060 && rc != 1072) return Fail("delete", rc);   // 1060 = not installed, 1072 = already marked
+        // Deletion completes once the last handle closes; a reinstall before
+        // then fails with 1072. Wait for it (a handle held elsewhere may keep
+        // it pending; the installer's create then waits too).
+        if (!WaitFor(() => Sc($"query {ServiceName}", quiet: true) == 1060, TimeSpan.FromSeconds(15)))
+            Console.WriteLine($"{ServiceName} is marked for deletion; it goes once every tool viewing it is closed.");
+        else
+            Console.WriteLine($"{ServiceName} removed.");
         return 0;
+    }
+
+    private static bool WaitFor(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline) return false;
+            Thread.Sleep(500);
+        }
+        return true;
+    }
+
+    private static string QueryOutput()
+    {
+        var psi = new ProcessStartInfo("sc.exe", $"query {ServiceName}")
+        {
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var p = Process.Start(psi)!;
+        var output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return output;
     }
 
     private static int Sc(string arguments, bool quiet = false)

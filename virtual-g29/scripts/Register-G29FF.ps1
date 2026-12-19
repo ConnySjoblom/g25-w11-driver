@@ -31,6 +31,10 @@ function DWords([uint32[]]$Values) {
     foreach ($v in $Values) { $bytes.AddRange([BitConverter]::GetBytes($v)) }
     Write-Output -NoEnumerate $bytes.ToArray()
 }
+function Invoke-Reg([string[]]$Arguments) {
+    & reg.exe @Arguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "reg.exe $($Arguments[0]) failed (exit $LASTEXITCODE): $($Arguments[1])" }
+}
 function Remove-Key([Microsoft.Win32.RegistryView]$View, [string]$Path) {
     $base = Open-Base $View
     try { $base.DeleteSubKeyTree($Path, $false) } finally { $base.Dispose() }
@@ -94,7 +98,11 @@ if ($Action -eq 'Install') {
         exit 0
     }
     if (Test-Path -LiteralPath $stateFile) {
-        Write-Host 'Virtual G29 OEM metadata already registered.'; exit 0
+        # Upgrade: the backup of the original state stays; rewrite our keys so
+        # a changed name or effect list (or a game's overwrite) is corrected.
+        Set-Registration Registry64
+        Set-Registration Registry32
+        Write-Host 'Virtual G29 OEM metadata refreshed.'; exit 0
     }
     New-Item -ItemType Directory -Force -Path $stateRoot | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -106,7 +114,7 @@ if ($Action -eq 'Install') {
     }
     foreach ($bits in 64, 32) {
         if ($state."oem$bits") {
-            & reg.exe export "HKCU\$oemPath" (Join-Path $backupDir "oem-$bits.reg") /y "/reg:$bits" | Out-Null
+            Invoke-Reg @('export', "HKCU\$oemPath", (Join-Path $backupDir "oem-$bits.reg"), '/y', "/reg:$bits")
         }
     }
     $state | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding utf8
@@ -129,7 +137,7 @@ foreach ($bits in 64, 32) {
     $view = if ($bits -eq 64) { [Microsoft.Win32.RegistryView]::Registry64 } else { [Microsoft.Win32.RegistryView]::Registry32 }
     Remove-Key $view $oemPath
     if ($state."oem$bits") {
-        & reg.exe import (Join-Path $state.backup "oem-$bits.reg") "/reg:$bits" | Out-Null
+        Invoke-Reg @('import', (Join-Path $state.backup "oem-$bits.reg"), "/reg:$bits")
     }
 }
 Remove-Item -LiteralPath $stateFile
