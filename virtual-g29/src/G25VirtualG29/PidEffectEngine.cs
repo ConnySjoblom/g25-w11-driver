@@ -187,9 +187,12 @@ sealed class PidEffectEngine
             break;
         }
         case 0x1B:                       // Block Free
-            _effects.Remove(d[0]);
-            foreach (var g in _lastUsed.Where(p => p.Value == d[0]).Select(p => p.Key).ToList()) _lastUsed.Remove(g);
+        {
+            var freed = d[0];
+            _effects.Remove(freed);
+            foreach (var g in _lastUsed.Where(p => p.Value == freed).Select(p => p.Key).ToList()) _lastUsed.Remove(g);
             break;
+        }
         case 0x1C:                       // Device Control
             switch (d[0])
             {
