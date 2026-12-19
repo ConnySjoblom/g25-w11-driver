@@ -20,7 +20,6 @@ sealed class PidForceFeedback : IDisposable
     private const ushort Infinite = 0xFFFF;          // PID duration "infinite"
     private const int PidMagnitudeMax = 10000;       // Set Constant Force logical range
     private static readonly TimeSpan Refresh = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan ReconnectWindow = TimeSpan.FromSeconds(30);
 
     private sealed class Effect
     {
@@ -48,8 +47,9 @@ sealed class PidForceFeedback : IDisposable
     private readonly AutoResetEvent _wake = new(false);
     private readonly Thread _writer;
     private volatile bool _stopping;
-    private HidStream? _stream;
-    private readonly int _rangeDegrees;
+    private volatile HidStream? _stream;
+    private volatile int _currentRange;   // degrees, re-sent on every (re)connect
+    private volatile bool _outputDown;    // no G25 output right now (telemetry reports 0)
 
     // Per-second stats, written by the writer thread only.
     private int _writes, _updates, _clipped, _min = int.MaxValue, _max = int.MinValue;
@@ -67,7 +67,7 @@ sealed class PidForceFeedback : IDisposable
         // Cartesian direction -1): pid.dll reports that effect as polar 90 deg
         // with the magnitude unchanged, while g25ff.dll sent -magnitude.
         _sign = invert ? 1 : -1;
-        _rangeDegrees = rangeDegrees;
+        _currentRange = rangeDegrees;
         _log.Line($"G25 force feedback: gain {userGain:P0}" + (invert ? ", inverted" : "") + ".");
 
         // The writer opens the G25 itself: HidHide restarts the wheel right
@@ -159,7 +159,10 @@ sealed class PidForceFeedback : IDisposable
     public long TakeReceivedDelta()
     {
         var now = Interlocked.Read(ref _received);
-        return now - Interlocked.Exchange(ref _lastReported, now);
+        var delta = now - Interlocked.Exchange(ref _lastReported, now);
+        // While the G25 output is down, report no FFB, so the service's status
+        // does not claim force feedback that is not reaching the wheel.
+        return _outputDown ? 0 : delta;
     }
 
     /// <summary>Apply a new rotation range mid-session (SET_RANGE only).</summary>
@@ -206,9 +209,17 @@ sealed class PidForceFeedback : IDisposable
         return (int)Math.Round(Math.Clamp(force, -32768, 32767));
     }
 
-    // Writer thread: wait for the G25's native output, then reset it.
-    private bool OpenWheel()
+    // Writer thread: (re)open the G25's native output and set it up: autocenter
+    // off and the current range. Used at start and after every write failure,
+    // so a re-enumerated wheel (HidHide restart, native switch, replug) gets the
+    // same setup. Retries until it works or we stop: the worker exits on its own
+    // when the wheel is really gone (G25Source), so giving up here would only
+    // leave the session without force feedback.
+    private bool Connect(bool reconnect)
     {
+        try { _stream?.Dispose(); } catch { }
+        _stream = null;
+        _outputDown = true;
         var waiting = Stopwatch.StartNew();
         var warned = false;
         while (!_stopping)
@@ -217,11 +228,15 @@ sealed class PidForceFeedback : IDisposable
             {
                 try
                 {
-                    stream.Write(Libg25.StopAll());
+                    if (!reconnect) stream.Write(Libg25.StopAll());
                     stream.Write(Libg25.DisableAutocenter());
-                    if (_rangeDegrees > 0 && Libg25.SetRange(_rangeDegrees) is { } range) stream.Write(range);
+                    var range = _currentRange;
+                    if (range > 0 && Libg25.SetRange(range) is { } setRange) stream.Write(setRange);
                     _stream = stream;
-                    _log.Line($"G25 force feedback output open: autocenter off, range {_rangeDegrees} deg.");
+                    _outputDown = false;
+                    _log.Line(reconnect
+                        ? $"G25 force feedback reconnected (autocenter off, range {range} deg)."
+                        : $"G25 force feedback output open: autocenter off, range {range} deg.");
                     return true;
                 }
                 catch { try { stream.Dispose(); } catch { } }
@@ -229,7 +244,7 @@ sealed class PidForceFeedback : IDisposable
             if (!warned && waiting.Elapsed > TimeSpan.FromSeconds(10))
             {
                 warned = true;
-                _log.Line("Still waiting for the G25 force-feedback output (046D:C299)...");
+                _log.Error("G25 force feedback: still waiting for the wheel's output (046D:C299)...");
             }
             Thread.Sleep(250);
         }
@@ -238,35 +253,52 @@ sealed class PidForceFeedback : IDisposable
 
     private void WriteLoop()
     {
-        if (!OpenWheel()) return;
+        if (!Connect(reconnect: false)) return;
         byte[]? last = null;
         var lastWrite = Stopwatch.GetTimestamp();
         while (!_stopping)
         {
-            _wake.WaitOne(5);
-            if (_stopping) break;
-
-            if (Interlocked.Exchange(ref _pendingRange, 0) is var degrees and > 0 && Libg25.SetRange(degrees) is { } range)
+            try
             {
-                if (!Write(range)) return;
-                _log.Line($"Wheel range: {degrees} deg");
+                _wake.WaitOne(5);
+                if (_stopping) break;
+
+                if (Interlocked.Exchange(ref _pendingRange, 0) is var degrees and > 0)
+                {
+                    _currentRange = degrees;
+                    if (Libg25.SetRange(degrees) is { } range)
+                    {
+                        if (!Write(range)) { last = null; continue; }
+                        _log.Line($"Wheel range: {degrees} deg");
+                    }
+                }
+
+                var force = DesiredForce(out var clipped);
+                var command = Libg25.ConstantForce(force);
+                _updates++;
+                if (clipped) _clipped++;
+                _min = Math.Min(_min, force);
+                _max = Math.Max(_max, force);
+
+                if (last == null || !command.AsSpan().SequenceEqual(last) || Stopwatch.GetElapsedTime(lastWrite) >= Refresh)
+                {
+                    // On failure Write has reconnected; resend on the next pass.
+                    if (!Write(command)) { last = null; continue; }
+                    last = command;
+                    lastWrite = Stopwatch.GetTimestamp();
+                    _writes++;
+                }
+                ReportStats();
             }
-
-            var force = DesiredForce(out var clipped);
-            var command = Libg25.ConstantForce(force);
-            _updates++;
-            if (clipped) _clipped++;
-            _min = Math.Min(_min, force);
-            _max = Math.Max(_max, force);
-
-            if (last == null || !command.AsSpan().SequenceEqual(last) || Stopwatch.GetElapsedTime(lastWrite) >= Refresh)
+            catch (Exception ex) when (!_stopping)
             {
-                if (!Write(command)) return;
-                last = command;
-                lastWrite = Stopwatch.GetTimestamp();
-                _writes++;
+                // Never let one bad pass end force feedback (or the process,
+                // without a StopAll): log, zero the wheel, carry on.
+                _log.Error($"G25 force feedback error: {ex.Message}");
+                try { _stream?.Write(Libg25.StopAll()); } catch { }
+                last = null;
+                Thread.Sleep(100);
             }
-            ReportStats();
         }
     }
 
@@ -284,7 +316,8 @@ sealed class PidForceFeedback : IDisposable
         _statsStart = Stopwatch.GetTimestamp();
     }
 
-    // Writer thread (and constructor/Dispose before/after it runs) only.
+    // Writer thread only. False when the write failed: the output has then been
+    // reopened (or we are stopping) and the caller should resend its state.
     private bool Write(byte[] report)
     {
         try
@@ -294,21 +327,8 @@ sealed class PidForceFeedback : IDisposable
         }
         catch (Exception ex) when (!_stopping)
         {
-            _log.Line($"G25 force feedback write failed ({ex.Message}); reconnecting...");
-            var deadline = DateTime.UtcNow + ReconnectWindow;
-            while (!_stopping && DateTime.UtcNow < deadline)
-            {
-                if (G25ForceFeedbackRelay.TryAcquireStream() is { } stream)
-                {
-                    try { _stream?.Dispose(); } catch { }
-                    _stream = stream;
-                    try { _stream.Write(Libg25.DisableAutocenter()); _stream.Write(report); } catch { continue; }
-                    _log.Line("G25 force feedback reconnected.");
-                    return true;
-                }
-                Thread.Sleep(500);
-            }
-            _log.Line("G25 force feedback stopped: the wheel did not come back.");
+            _log.Error($"G25 force feedback write failed ({ex.Message}); reconnecting...");
+            Connect(reconnect: true);
             return false;
         }
         catch
@@ -321,13 +341,12 @@ sealed class PidForceFeedback : IDisposable
     {
         _stopping = true;
         _wake.Set();
-        var stopped = _writer.Join(1000);
-        if (stopped)
-        {
-            // Never leave a force on the wheel.
-            try { _stream?.Write(Libg25.StopAll()); } catch { }
-            _wake.Dispose();
-        }
+        var stopped = _writer.Join(2000);
+        if (!stopped) _log.Error("G25 force feedback writer did not stop in 2 s; stopping the wheel anyway.");
+        // Never leave a force on the wheel, even if the writer is stuck: one
+        // more 8-byte report next to it is harmless.
+        try { _stream?.Write(Libg25.StopAll()); } catch { }
+        if (stopped) _wake.Dispose();
         try { _stream?.Dispose(); } catch { }
         _log.Line("G25 force feedback off.");
     }

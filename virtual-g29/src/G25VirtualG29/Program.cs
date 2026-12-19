@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using HIDMaestro;
 using SharpDX.DirectInput;
@@ -27,6 +28,7 @@ static partial class Program
                 "bridge" => Bridge(ParseOptions(rest)),
                 "install-driver" => InstallDriverOnly(),
                 "hidhide-revert" => HidHideRevert(),
+                "stop-wheel" => StopWheel(),
                 "cleanup" => Cleanup(),
                 "pid-probe" => PidProbe(rest),
                 "pid-wheel" => PidWheel(rest),
@@ -61,6 +63,7 @@ static partial class Program
         Console.WriteLine("  cleanup                 Remove HIDMaestro virtual devices");
         Console.WriteLine("  pid-probe [options]     Virtual HID PID wheel (1209:0001); log game FFB reports, send nothing to the G25");
         Console.WriteLine("                          options: bridge options plus --log <path> (default: Desktop)");
+        Console.WriteLine("  stop-wheel              Stop all G25 forces (used by the service after a worker exits)");
         Console.WriteLine("  pid-wheel [options]     Virtual HID PID wheel that plays game force feedback on the G25");
         Console.WriteLine("                          (also takes the bridge options, e.g. --wheel-range, --log <path>)");
         Console.WriteLine("                          --ffb-gain <0..200>  overall strength in percent (default 100)");
@@ -165,6 +168,29 @@ static partial class Program
     static void RegisterShutdownSignals(BridgeOptions options)
     {
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; Shutdown.Cancel(); };
+        // Stop cleanly (forces off, HidHide reverted) when the supervising
+        // service dies without telling us, e.g. ended in Task Manager: an
+        // orphaned worker would keep the wheel and fight the next one for it.
+        if (options.ParentProcessId is int parentId)
+        {
+            Process? parent = null;
+            try { parent = Process.GetProcessById(parentId); } catch { }
+            if (parent == null)
+            {
+                Console.Error.WriteLine("--parent-pid: the supervising service is already gone; stopping.");
+                Shutdown.Cancel();
+            }
+            else
+            {
+                new Thread(() =>
+                {
+                    try { parent.WaitForExit(); } catch { return; }
+                    if (Shutdown.IsCancellationRequested) return;
+                    Console.Error.WriteLine("The supervising service exited; stopping.");
+                    Shutdown.Cancel();
+                }) { IsBackground = true, Name = "parent watcher" }.Start();
+            }
+        }
         if (string.IsNullOrEmpty(options.StopEventName)) return;
         if (!EventWaitHandle.TryOpenExisting(options.StopEventName, out var stopEvent))
         {
@@ -237,6 +263,9 @@ static partial class Program
 
         // Hide the physical G25 from local games so they bind the virtual G29.
         // Reverted when this scope unwinds (Ctrl+C, stop-event, or a throw).
+        // HidHide only hides native-mode nodes: switch a compat-mode wheel first.
+        if (options.HideLocalG25 && !G25Source.EnsureNativeMode(TimeSpan.FromSeconds(10)))
+            Console.Error.WriteLine("No G25 in native mode (046D:C299) to hide yet.");
         using var hidHide = options.HideLocalG25 ? HidHide.Cloak(Environment.ProcessPath ?? "") : null;
 
         // Serialise G25 HID output with g25tool / g25ff.dll / g25tray, which take
@@ -262,6 +291,8 @@ static partial class Program
         {
             target.OutputReceived += (_, packet) =>
             {
+              try
+              {
                 // HIDMaestro's USB/IP backend currently exposes byte zero as a
                 // report ID, although this G29 descriptor does not use report IDs.
                 var raw = packet.ReportId == 0
@@ -270,6 +301,13 @@ static partial class Program
                 if (options.TraceOutput)
                     Console.WriteLine($"OUT source={packet.Source} raw={Convert.ToHexString(raw)}");
                 forceFeedback?.Enqueue(raw);
+              }
+              catch (Exception ex)
+              {
+                  // Never throw into the HIDMaestro callback (it could take the
+                  // process down before HidHide is reverted).
+                  Console.Error.WriteLine($"Force feedback report error: {ex.Message}");
+              }
             };
         }
 
@@ -307,6 +345,23 @@ static partial class Program
     static int HidHideRevert()
     {
         HidHide.RevertLeftoverState();
+        return 0;
+    }
+
+    // Zero the G25's forces (stop all effects, autocenter off). The service runs
+    // this after a worker exited or was killed: a dead worker sends nothing,
+    // and the wheel would keep its last force. Harmless when the wheel is idle
+    // or absent.
+    static int StopWheel()
+    {
+        using var stream = G25ForceFeedbackRelay.TryAcquireStream();
+        if (stream == null) return 0;
+        try
+        {
+            stream.Write(Libg25.StopAll());
+            stream.Write(Libg25.DisableAutocenter());
+        }
+        catch (Exception ex) { return Fail($"Could not stop the G25: {ex.Message}"); }
         return 0;
     }
 
@@ -484,6 +539,10 @@ static partial class Program
                 case "--user-sid":
                     options.UserSid = RequireValue(args, ref i, "--user-sid");
                     break;
+                case "--parent-pid":
+                    if (!int.TryParse(RequireValue(args, ref i, "--parent-pid"), out var parent)) throw new ArgumentException("--parent-pid must be a process id");
+                    options.ParentProcessId = parent;
+                    break;
                 default: throw new ArgumentException($"Unknown option: {args[i]}");
             }
         }
@@ -509,12 +568,62 @@ static partial class Program
         return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
-    // Same name g25tool / g25ff.dll / g25tray use (src/device/g25_device.cpp).
-    const string WriterMutexName = @"Local\g25tool-output-v1";
+    // Same name and security as g25tool / g25ff.dll / g25tray use
+    // (src/device/g25_device.cpp). Global, so the service's worker in session 0
+    // and the user's tray and games share one lock; the DACL lets every user
+    // and low-integrity process wait on and release it.
+    const string WriterMutexName = @"Global\g25-output-v2";
+    const string WriterMutexSddl = "D:(A;;0x1F0001;;;WD)(A;;0x1F0001;;;SY)S:(ML;;NW;;;LW)";
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecurityAttributes
+    {
+        public int Length;
+        public IntPtr SecurityDescriptor;
+        public int InheritHandle;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string sddl, uint revision, out IntPtr descriptor, IntPtr size);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeWaitHandle CreateMutexW(
+        ref SecurityAttributes attributes, bool initialOwner, string name);
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr memory);
+
+    static Mutex OpenWriterMutex()
+    {
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(WriterMutexSddl, 1, out var descriptor, IntPtr.Zero))
+            throw new System.ComponentModel.Win32Exception();
+        try
+        {
+            var attributes = new SecurityAttributes
+            {
+                Length = Marshal.SizeOf<SecurityAttributes>(),
+                SecurityDescriptor = descriptor,
+            };
+            var handle = CreateMutexW(ref attributes, false, WriterMutexName);
+            if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception();
+            var mutex = new Mutex(false);
+            mutex.SafeWaitHandle.Dispose();
+            mutex.SafeWaitHandle = handle;
+            return mutex;
+        }
+        finally { LocalFree(descriptor); }
+    }
 
     static IDisposable AcquireWriterLock()
     {
-        var mutex = new Mutex(false, WriterMutexName);
+        Mutex mutex;
+        try { mutex = OpenWriterMutex(); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Could not open the shared G25 writer lock ({ex.Message}); proceeding without it.");
+            return new Releaser(null, false);
+        }
         bool held;
         try { held = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
         catch (AbandonedMutexException) { held = true; }
@@ -523,12 +632,12 @@ static partial class Program
         return new Releaser(mutex, held);
     }
 
-    sealed class Releaser(Mutex mutex, bool held) : IDisposable
+    sealed class Releaser(Mutex? mutex, bool held) : IDisposable
     {
         public void Dispose()
         {
-            if (held) { try { mutex.ReleaseMutex(); } catch { } }
-            mutex.Dispose();
+            if (held) { try { mutex?.ReleaseMutex(); } catch { } }
+            mutex?.Dispose();
         }
     }
 

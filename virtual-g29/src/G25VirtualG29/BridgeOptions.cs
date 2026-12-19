@@ -38,4 +38,6 @@ sealed record BridgeOptions
     // SID of the interactive user whose tray owns HKU\<sid>\Software\g25-driver.
     // When set, the worker watches that key and applies "Rotation" changes live.
     public string? UserSid { get; set; }
+    // The g25vg29 service's process id: stop when it exits (orphan guard).
+    public int? ParentProcessId { get; set; }
 }
