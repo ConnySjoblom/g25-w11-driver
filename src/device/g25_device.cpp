@@ -1,14 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "device/g25_device.h"
+#include <sddl.h>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace g25 {
 namespace {
 // The one wheel-output mutex every g25 writer shares: g25tool, g25tray,
-// g25ff.dll and the bridge worker.
-constexpr wchar_t output_mutex_name[] = L"Local\\g25tool-output-v1";
+// g25ff.dll and the bridge worker. Global, because the bridge worker runs
+// under the g25vg29 service in session 0 while the tray and games run in the
+// user's session; Local\ names are per session and would not meet.
+constexpr wchar_t output_mutex_name[] = L"Global\\g25-output-v2";
+// Whoever creates it first sets its DACL. Let every user (and low-integrity
+// game processes) wait on and release it, so a SYSTEM-created mutex does not
+// lock the user's tray out and vice versa. Same string in the bridge
+// (virtual-g29/src/G25VirtualG29/Program.cs).
+constexpr wchar_t output_mutex_sddl[] = L"D:(A;;0x1F0001;;;WD)(A;;0x1F0001;;;SY)S:(ML;;NW;;;LW)";
+
+HANDLE create_output_mutex(const wchar_t* name) noexcept {
+    if (std::wstring_view(name) != output_mutex_name) return CreateMutexW(nullptr, FALSE, name);
+    PSECURITY_DESCRIPTOR descriptor{};
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(output_mutex_sddl, SDDL_REVISION_1, &descriptor, nullptr))
+        return CreateMutexW(nullptr, FALSE, name);
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
+    HANDLE handle = CreateMutexW(&attributes, FALSE, name);
+    LocalFree(descriptor);
+    return handle;
+}
 }
 DeviceInfo select_device(const std::vector<DeviceInfo>& devices, std::optional<std::size_t> index) {
     if (index) {
@@ -89,7 +109,7 @@ WriterLock::WriterLock() : WriterLock(std::chrono::milliseconds{0}) {}
 WriterLock::WriterLock(std::chrono::milliseconds timeout)
     : WriterLock(output_mutex_name, timeout) {}
 WriterLock::WriterLock(const wchar_t* mutex_name, std::chrono::milliseconds timeout)
-    : handle_(CreateMutexW(nullptr, FALSE, mutex_name)) {
+    : handle_(create_output_mutex(mutex_name)) {
     if (!handle_.valid()) throw std::runtime_error(windows_error("CreateMutex(output)", GetLastError()));
     const auto result = WaitForSingleObject(handle_.get(), static_cast<DWORD>(timeout.count()));
     if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED)
@@ -98,11 +118,14 @@ WriterLock::WriterLock(const wchar_t* mutex_name, std::chrono::milliseconds time
 }
 WriterLock::~WriterLock() { ReleaseMutex(handle_.get()); }
 bool WriterLock::available() noexcept {
-    UniqueHandle handle(CreateMutexW(nullptr, FALSE, output_mutex_name));
-    if (!handle.valid()) return false;
+    return probe() != LockState::held;
+}
+WriterLock::LockState WriterLock::probe() noexcept {
+    UniqueHandle handle(create_output_mutex(output_mutex_name));
+    if (!handle.valid()) return LockState::held;
     const auto result = WaitForSingleObject(handle.get(), 0);
-    const bool got = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
-    if (got) ReleaseMutex(handle.get());
-    return got;
+    if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) return LockState::held;
+    ReleaseMutex(handle.get());
+    return result == WAIT_ABANDONED ? LockState::abandoned : LockState::free;
 }
 }

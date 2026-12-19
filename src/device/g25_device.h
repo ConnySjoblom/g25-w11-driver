@@ -10,8 +10,9 @@ void require_g25_writer(const DeviceInfo& info, bool switching_mode);
 void print_device_info(const DeviceInfo& info, std::size_t index, bool detailed);
 void print_inputs(const InputState& state, int assumed_range, bool raw, std::span<const std::uint8_t> report);
 
-// Serializes this tool's writers within the interactive Windows session.
-// Does not claim to lock out unrelated games or vendor tools.
+// Serializes this tool's writers across sessions (the tray and games in the
+// user's session, the bridge worker under the service in session 0). Does not
+// claim to lock out unrelated games or vendor tools.
 //
 // This wraps a named Win32 mutex, so it carries thread affinity: the thread
 // that constructs a WriterLock must be the thread that destroys it. Releasing
@@ -41,6 +42,12 @@ public:
     // this clears the abandoned state, and the WriterLock built afterwards sees
     // a clean acquisition instead of reporting the crash.
     static bool available() noexcept;
+
+    // Same peek, telling apart a writer that died holding the mutex (a game
+    // that crashed or exited without releasing DirectInput, a killed worker).
+    // Such a writer never stopped its forces: the caller should.
+    enum class LockState { free, held, abandoned };
+    static LockState probe() noexcept;
 
 private:
     UniqueHandle handle_;

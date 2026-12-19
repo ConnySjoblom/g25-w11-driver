@@ -38,6 +38,7 @@ sealed class G25ForceFeedbackRelay : IDisposable
     private long _lastReported;
 
     private readonly Libg25.FfbMode _ffbMode;
+    private volatile int _rangeDegrees;   // re-sent after a reconnect
 
     private G25ForceFeedbackRelay(HidStream stream, string productName, Libg25.FfbMode ffbMode)
     {
@@ -56,6 +57,7 @@ sealed class G25ForceFeedbackRelay : IDisposable
     {
         _commands.TryAdd(Libg25.StopAll());
         _commands.TryAdd(Libg25.DisableAutocenter());
+        _rangeDegrees = rangeDegrees;
         var range = Libg25.SetRange(rangeDegrees);
         if (range != null)
         {
@@ -75,10 +77,11 @@ sealed class G25ForceFeedbackRelay : IDisposable
     /// </summary>
     public void SetRange(int degrees)
     {
-        if (_failure != null) return;
+        if (_failure != null || _stopping) return;
         var range = Libg25.SetRange(degrees);
         if (range == null) return;
-        _commands.TryAdd(range);
+        _rangeDegrees = degrees;
+        try { _commands.TryAdd(range); } catch (InvalidOperationException) { }   // includes ObjectDisposedException
         Console.WriteLine($"Wheel range: {degrees} deg");
     }
 
@@ -120,6 +123,14 @@ sealed class G25ForceFeedbackRelay : IDisposable
             {
                 try { _stream.Dispose(); } catch { }
                 _stream = stream;
+                // A re-enumerated wheel starts with autocenter on and its
+                // default range: set it up again.
+                try
+                {
+                    _stream.Write(Libg25.DisableAutocenter());
+                    if (_rangeDegrees > 0 && Libg25.SetRange(_rangeDegrees) is { } range) _stream.Write(range);
+                }
+                catch { /* the next report write will retry */ }
                 Console.Error.WriteLine("Force feedback output reconnected.");
                 return true;
             }
@@ -130,11 +141,18 @@ sealed class G25ForceFeedbackRelay : IDisposable
 
     public void Enqueue(ReadOnlySpan<byte> rawG29Report)
     {
-        if (_failure != null || rawG29Report.Length < 1) return;
+        if (_failure != null || _stopping || rawG29Report.Length < 1) return;
 
         Interlocked.Increment(ref _received);
-        foreach (var report in Libg25.FfbTranslate(rawG29Report, _ffbMode))
-            if (!_commands.TryAdd(report)) Interlocked.Increment(ref _dropped);
+        try
+        {
+            foreach (var report in Libg25.FfbTranslate(rawG29Report, _ffbMode))
+                if (!_commands.TryAdd(report)) Interlocked.Increment(ref _dropped);
+        }
+        // Shutdown race: the queue completed (or was disposed) after the check
+        // above (ObjectDisposedException is one too). Reports from a game that
+        // is still running are simply dropped.
+        catch (InvalidOperationException) { }
     }
 
     private void WriteLoop()
@@ -166,21 +184,16 @@ sealed class G25ForceFeedbackRelay : IDisposable
     {
         _stopping = true;
         _commands.CompleteAdding();
-        var stopped = _writer.Join(1000);
+        var stopped = _writer.Join(2000);
 
         try
         {
-            // Only safe once the writer thread has left - two threads writing the
-            // same HID endpoint would interleave reports.
-            if (stopped)
-            {
-                _stream.Write(Libg25.StopAll());
-                _stream.Write(Libg25.DisableAutocenter());
-            }
-            else
-            {
-                Console.Error.WriteLine("Force feedback writer did not stop in 1s; skipping the shutdown reset.");
-            }
+            // Never leave a force on the wheel. If the writer is stuck, write
+            // anyway: HID output reports are whole 8-byte writes, so at worst a
+            // queued report lands next to ours.
+            if (!stopped) Console.Error.WriteLine("Force feedback writer did not stop in 2 s; stopping the wheel anyway.");
+            _stream.Write(Libg25.StopAll());
+            _stream.Write(Libg25.DisableAutocenter());
         }
         catch (Exception ex)
         {

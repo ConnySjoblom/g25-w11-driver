@@ -97,6 +97,30 @@ sealed class G25Source : IDisposable
 
     private const int G25CompatibilityProductId = 0xC294;
 
+    /// <summary>
+    /// Make sure the G25 is in native mode (046D:C299) before HidHide cloaks it:
+    /// the cloak only hides the native nodes, so a wheel still in compatibility
+    /// mode would be switched later and stay visible to games. Waits up to
+    /// <paramref name="timeout"/>; returns whether a native G25 is present.
+    /// </summary>
+    public static bool EnsureNativeMode(TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        var nextSwitch = DateTime.MinValue;
+        while (true)
+        {
+            if (DeviceList.Local.GetHidDevices(LogitechVendorId, G25NativeProductId).Any()) return true;
+            if (DateTime.UtcNow >= deadline) return false;
+            if (DateTime.UtcNow >= nextSwitch)
+            {
+                nextSwitch = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+                if (TrySwitchToNativeMode())
+                    Console.WriteLine("G25 found in compatibility mode (046D:C294); switched it to native mode.");
+            }
+            Thread.Sleep(250);
+        }
+    }
+
     // Sends the native-mode command to a G25 in compatibility mode. True if a
     // write went out (the wheel then re-enumerates as 046D:C299).
     private static bool TrySwitchToNativeMode()
@@ -125,8 +149,17 @@ sealed class G25Source : IDisposable
         // Parsed by the service to tell "hidden by HidHide" from "unplugged".
         Console.WriteLine("WHEEL: lost");
         var deadline = DateTime.UtcNow + ReconnectWindow;
+        var nextNativeSwitch = DateTime.UtcNow + TimeSpan.FromSeconds(1);
         while (!_stopping && DateTime.UtcNow < deadline)
         {
+            // A replugged G25 comes back in compatibility mode; without the tray
+            // nothing else would switch it and we would give up.
+            if (DateTime.UtcNow >= nextNativeSwitch)
+            {
+                nextNativeSwitch = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+                if (TrySwitchToNativeMode())
+                    Console.WriteLine("G25 came back in compatibility mode; switched it to native mode.");
+            }
             var stream = TryAcquireStream();
             if (stream != null)
             {

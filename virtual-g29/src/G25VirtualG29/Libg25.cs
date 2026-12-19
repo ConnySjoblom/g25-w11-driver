@@ -51,8 +51,12 @@ static partial class Libg25
     /// <summary>0 = passthrough, 1 = normalise GFN's G29 constant-force report to lg4ff form.</summary>
     public enum FfbMode { Passthrough = 0, Translate = 1 }
 
-    [LibraryImport(Dll, EntryPoint = "g25_libg25_version", StringMarshalling = StringMarshalling.Utf8)]
-    public static partial string Version();
+    // The DLL returns a static string: marshal it by hand. A string return
+    // with Utf8 marshalling would free that pointer and corrupt the heap.
+    [LibraryImport(Dll, EntryPoint = "g25_libg25_version")]
+    private static partial IntPtr g25_libg25_version();
+
+    public static string Version() => Marshal.PtrToStringUTF8(g25_libg25_version()) ?? "";
 
     /// <summary>Decode a 12-byte Windows HID input report. Returns null on a malformed report.</summary>
     public static InputState? DecodeInput(ReadOnlySpan<byte> report)

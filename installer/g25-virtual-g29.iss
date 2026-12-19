@@ -47,6 +47,10 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "{#HidHideSetup}"; Flags:
 Source: "{#PayloadDir}\{#HidHideSetup}"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; Per-user OEM / force-feedback registration for the virtual G29 (local games).
 Source: "..\virtual-g29\scripts\Register-G29FF.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; For the G HUB advice below: a fixed path that works in any admin shell.
+Source: "..\scripts\Block-GHubWinUsb.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; Run before files are replaced (PrepareToInstall); not kept.
+Source: "Stop-Bridge.ps1"; Flags: dontcopy
 
 [Run]
 ; Hide the physical G25 from local DirectInput games (does nothing to GeForce NOW).
@@ -93,13 +97,9 @@ var
 begin
   Result := '';
   WasRunning := False;
+  ExtractTemporaryFile('Stop-Bridge.ps1');
   if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-          '-NoProfile -ExecutionPolicy Bypass -Command "$s = Get-Service g25vg29 -ErrorAction SilentlyContinue; ' +
-          'if ($s -and $s.Status -ne ''Stopped'') { Stop-Service g25vg29 -Force -ErrorAction SilentlyContinue; ' +
-          '$r = 10 } else { $r = 0 }; ' +
-          'Get-Process g25-virtual-g29, g25vg29 -ErrorAction SilentlyContinue | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue; ' +
-          'Get-Process g25-virtual-g29, g25vg29 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; ' +
-          'exit $r"',
+          ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{tmp}\Stop-Bridge.ps1" -AppDir "{app}"'),
           '', SW_HIDE, ewWaitUntilTerminated, Code) then
     WasRunning := Code = 10;
 end;
@@ -116,7 +116,7 @@ begin
   if (CurStep = ssPostInstall) and DirExists(ExpandConstant('{commonpf}\LGHUB')) then
     MsgBox('Logitech G HUB looks installed. Its WinUSB driver can take over the G25 in compatibility mode and stop the wheel working.'
       + #13#10#13#10 + 'If the G25 stops responding, open Terminal (Admin) and run:'
-      + #13#10 + 'powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\g25ff\scripts\Block-GHubWinUsb.ps1"'
+      + #13#10 + 'powershell -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}') + '\Block-GHubWinUsb.ps1"'
       + #13#10#13#10 + 'Details in docs\ghub-coexistence.md.',
       mbInformation, MB_OK);
 end;

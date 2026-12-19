@@ -94,6 +94,29 @@ function Remove-Key([Microsoft.Win32.RegistryView]$View, [string]$Path) {
     $base = Open-Base $View
     try { $base.DeleteSubKeyTree($Path, $false) } finally { $base.Dispose() }
 }
+function Invoke-Reg([string[]]$Arguments) {
+    & reg.exe @Arguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "reg.exe $($Arguments[0]) failed (exit $LASTEXITCODE): $($Arguments[1])" }
+}
+# Only this user's tray: other sessions' trays belong to other users (and
+# Stop-Process on them fails with access denied, which aborted uninstall).
+function Stop-OwnTray {
+    $session = (Get-Process -Id $PID).SessionId
+    Get-Process -Name 'g25tray' -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $session } |
+        ForEach-Object {
+            Stop-Process -Id $_.Id -ErrorAction SilentlyContinue
+            $_.WaitForExit(5000) | Out-Null
+        }
+}
+function Set-RunEntry([string]$TrayPath) {
+    $runBase = Open-Base Registry64
+    try {
+        $runKey = $runBase.CreateSubKey($runPath, $true)
+        try { $runKey.SetValue($runName, ('"' + $TrayPath + '"'), [Microsoft.Win32.RegistryValueKind]::String) }
+        finally { $runKey.Dispose() }
+    } finally { $runBase.Dispose() }
+}
 function Copy-IfDifferent([string]$Source, [string]$Destination) {
     $sourceFull = [IO.Path]::GetFullPath($Source)
     $destinationFull = [IO.Path]::GetFullPath($Destination)
@@ -101,8 +124,32 @@ function Copy-IfDifferent([string]$Source, [string]$Destination) {
     Copy-Item -LiteralPath $sourceFull -Destination $destinationFull
 }
 
+if ($Action -eq 'Install' -and (Test-Path -LiteralPath $stateFile)) {
+    # Upgrade: keep the saved state (it records what was there before the
+    # first install, which uninstall restores), refresh binaries and keys.
+    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    if ($state.version -lt 3) { throw 'An old g25ff registration was found; uninstall it before installing this version.' }
+    $source64 = (Resolve-Path -LiteralPath $Dll64).Path
+    $source32 = (Resolve-Path -LiteralPath $Dll32).Path
+    $sourceTray = (Resolve-Path -LiteralPath $Tray).Path
+    Stop-OwnTray
+    try {
+        Copy-IfDifferent $source64 $state.dll64
+        Copy-IfDifferent $source32 $state.dll32
+        Copy-IfDifferent $sourceTray $state.tray
+    } catch {
+        throw "Could not replace the driver files ($($_.Exception.Message)). Close any game using the wheel and try again."
+    }
+    Set-Registration Registry64 $state.dll64
+    Set-Registration Registry32 $state.dll32
+    Set-RunEntry $state.tray
+    Write-Host 'g25ff updated for the current user (64-bit and 32-bit).'
+    Start-Process -FilePath $state.tray -WindowStyle Hidden
+    Write-Host 'G25 Control started.'
+    exit 0
+}
+
 if ($Action -eq 'Install') {
-    if (Test-Path -LiteralPath $stateFile) { throw "g25ff is already registered; uninstall it before reinstalling." }
     $source64 = (Resolve-Path -LiteralPath $Dll64).Path
     $source32 = (Resolve-Path -LiteralPath $Dll32).Path
     $sourceTray = (Resolve-Path -LiteralPath $Tray).Path
@@ -135,19 +182,14 @@ if ($Action -eq 'Install') {
         runExisted = ($null -ne $previousRun); runValue = $previousRun; runKind = $previousRunKind
     }
     foreach ($bits in 64, 32) {
-        if ($state."oem$bits") { & reg.exe export "HKCU\$oemPath" (Join-Path $backupDir "oem-$bits.reg") /y "/reg:$bits" | Out-Null }
-        if ($state."com$bits") { & reg.exe export "HKCU\$comPath" (Join-Path $backupDir "com-$bits.reg") /y "/reg:$bits" | Out-Null }
+        if ($state."oem$bits") { Invoke-Reg @('export', "HKCU\$oemPath", (Join-Path $backupDir "oem-$bits.reg"), '/y', "/reg:$bits") }
+        if ($state."com$bits") { Invoke-Reg @('export', "HKCU\$comPath", (Join-Path $backupDir "com-$bits.reg"), '/y', "/reg:$bits") }
     }
     $state | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding utf8
     try {
         Set-Registration Registry64 $resolved64
         Set-Registration Registry32 $resolved32
-        $runBase = Open-Base Registry64
-        try {
-            $runKey = $runBase.CreateSubKey($runPath, $true)
-            try { $runKey.SetValue($runName, ('"' + $resolvedTray + '"'), [Microsoft.Win32.RegistryValueKind]::String) }
-            finally { $runKey.Dispose() }
-        } finally { $runBase.Dispose() }
+        Set-RunEntry $resolvedTray
     } catch {
         Write-Warning 'Registration failed; run this script with -Action Uninstall to restore the saved state.'
         throw
@@ -162,7 +204,7 @@ if ($Action -eq 'Install') {
 if (-not (Test-Path -LiteralPath $stateFile)) { throw 'No g25ff installation state was found.' }
 $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
 if ($state.version -ge 3) {
-    Get-Process -Name 'g25tray' -ErrorAction SilentlyContinue | Stop-Process
+    Stop-OwnTray
     $runBase = Open-Base Registry64
     try {
         $runKey = $runBase.CreateSubKey($runPath, $true)
@@ -178,11 +220,11 @@ if ($state.version -ge 3) {
 foreach ($bits in 64, 32) {
     $view = if ($bits -eq 64) { [Microsoft.Win32.RegistryView]::Registry64 } else { [Microsoft.Win32.RegistryView]::Registry32 }
     Remove-Key $view $comPath
-    if ($state."com$bits") { & reg.exe import (Join-Path $state.backup "com-$bits.reg") "/reg:$bits" | Out-Null }
+    if ($state."com$bits") { Invoke-Reg @('import', (Join-Path $state.backup "com-$bits.reg"), "/reg:$bits") }
     if (-not $state."oem$bits") { Remove-Key $view $oemPath }
     else {
         Remove-Key $view $oemPath
-        & reg.exe import (Join-Path $state.backup "oem-$bits.reg") "/reg:$bits" | Out-Null
+        Invoke-Reg @('import', (Join-Path $state.backup "oem-$bits.reg"), "/reg:$bits")
     }
 }
 Remove-Item -LiteralPath $stateFile
@@ -198,7 +240,8 @@ if ($state.version -ge 2) {
         if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full }
     }
     foreach ($directory in @((Split-Path -Parent $state.dll64), (Split-Path -Parent $state.dll32))) {
-        if (Test-Path -LiteralPath $directory) { [IO.Directory]::Delete($directory, $false) }
+        # Only when empty; a leftover file (e.g. a crash dump) is not an uninstall failure.
+        if (Test-Path -LiteralPath $directory) { try { [IO.Directory]::Delete($directory, $false) } catch [IO.IOException] {} }
     }
     if ($state.version -ge 3 -and (Test-Path -LiteralPath (Split-Path -Parent $state.tray))) {
         # The shared bin directory still contains architecture subdirectories at this point.

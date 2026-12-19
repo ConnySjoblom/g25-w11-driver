@@ -24,7 +24,12 @@ if (-not $Version) {
 }
 if (-not $OutputPath) { $OutputPath = Join-Path $repoRoot 'dist\CHANGELOG.md' }
 if (-not $PreviousRef) {
-    $PreviousRef = (Git-Lines @('describe', '--tags', '--abbrev=0', "$Version^") | Select-Object -First 1)
+    # A release version is its own tag: start from the tag before it. Dev and
+    # nightly versions are no tag ("$Version^" is not a ref and git printed
+    # nothing, so the whole history was listed): start from the latest tag.
+    $isTag = @(Git-Lines @('rev-parse', '--verify', '--quiet', "refs/tags/$Version")).Count -gt 0
+    $from = if ($isTag) { "$Version^" } else { 'HEAD' }
+    $PreviousRef = (Git-Lines @('describe', '--tags', '--abbrev=0', $from) | Select-Object -First 1)
     if (-not $PreviousRef) { $PreviousRef = (Git-Lines @('rev-list', '--max-parents=0', 'HEAD') | Select-Object -First 1) }
 }
 

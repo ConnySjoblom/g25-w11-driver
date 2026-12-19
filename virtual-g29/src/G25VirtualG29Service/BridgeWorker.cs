@@ -26,6 +26,10 @@ sealed partial class BridgeWorker(
 
     private volatile bool _wheelGone;
 
+    // A worker that ran this long counts as a working session: its exit starts
+    // the failure count (and backoff) from scratch.
+    private static readonly TimeSpan HealthyRun = TimeSpan.FromMinutes(1);
+
     protected override async Task ExecuteAsync(CancellationToken stopping)
     {
         var exe = Path.Combine(AppContext.BaseDirectory, "g25-virtual-g29.exe");
@@ -36,107 +40,134 @@ sealed partial class BridgeWorker(
             return;
         }
 
+        DataDirectory.Secure(log);
+
         var stopEventName = $@"Local\g25vg29-stop-{Environment.ProcessId}";
         using var stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, stopEventName);
 
         var failures = 0;
-        while (!stopping.IsCancellationRequested)
+        try
         {
-            stopEvent.Reset();
-            _wheelGone = false;
-            status.Update(s => { s.State = failures == 0 ? "starting" : "restarting"; s.LastError = null; });
-
-            // Re-read on every (re)start so a config / tray change is picked up.
-            var cfg = Config.Load();
-            var tray = TrayRotation();
-            var wheelRange = tray.Degrees ?? cfg.WheelRangeDegrees;
-            // The tray's "VirtualWheel" choice wins over config.json's Mode.
-            var mode = (tray.Mode ?? cfg.Mode).Equals("pid", StringComparison.OrdinalIgnoreCase) ? "pid" : "g29";
-            status.Update(s => s.Mode = mode);
-            var args = string.Join(' ', mode == "pid"
-                ? BuildPidArgs(cfg, wheelRange, stopEventName, tray.Sid)
-                : BuildArgs(cfg, wheelRange, stopEventName, tray.Sid));
-            log.LogInformation("starting bridge: {Args}", args);
-
-            using var proc = new Process
+            while (!stopping.IsCancellationRequested)
             {
-                StartInfo = new ProcessStartInfo(exe, args)
+                stopEvent.Reset();
+                _wheelGone = false;
+                status.Update(s => { s.State = failures == 0 ? "starting" : "restarting"; s.LastError = null; });
+
+                // Re-read on every (re)start so a config / tray change is picked up.
+                var cfg = Config.Load();
+                var tray = TrayRotation();
+                var wheelRange = tray.Degrees ?? cfg.WheelRangeDegrees;
+                // The tray's "VirtualWheel" choice wins over config.json's Mode.
+                var mode = (tray.Mode ?? cfg.Mode).Equals("pid", StringComparison.OrdinalIgnoreCase) ? "pid" : "g29";
+                status.Update(s => s.Mode = mode);
+                var args = (mode == "pid"
+                    ? BuildPidArgs(cfg, wheelRange, stopEventName, tray.Sid)
+                    : BuildArgs(cfg, wheelRange, stopEventName, tray.Sid)).ToList();
+                log.LogInformation("starting bridge: {Args}", string.Join(' ', args));
+
+                var startInfo = new ProcessStartInfo(exe)
                 {
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     WorkingDirectory = AppContext.BaseDirectory,
-                },
-                EnableRaisingEvents = true,
-            };
-            proc.OutputDataReceived += (_, e) => OnLine(e.Data);
-            proc.ErrorDataReceived += (_, e) => OnLine(e.Data, isError: true);
+                };
+                // ArgumentList quotes each value itself (paths, profile names).
+                foreach (var arg in args) startInfo.ArgumentList.Add(arg);
 
-            try { proc.Start(); }
-            catch (Exception ex)
-            {
-                status.Update(s => { s.State = "faulted"; s.LastError = ex.Message; });
-                log.LogError(ex, "could not start bridge");
-                return;
-            }
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
+                using var proc = new Process { StartInfo = startInfo };
+                proc.OutputDataReceived += (_, e) => OnLine(e.Data);
+                proc.ErrorDataReceived += (_, e) => OnLine(e.Data, isError: true);
 
-            var exited = new TaskCompletionSource();
-            proc.Exited += (_, _) => exited.TrySetResult();
-
-            try { await exited.Task.WaitAsync(stopping); }
-            catch (OperationCanceledException) { /* service is stopping */ }
-
-            if (stopping.IsCancellationRequested)
-            {
-                status.Update(s => s.State = "stopping");
-                try { stopEvent.Set(); } catch { }
-                if (!proc.WaitForExit(10_000))
+                try { proc.Start(); }
+                catch (Exception ex)
                 {
-                    log.LogWarning("bridge did not stop in 10s; killing");
-                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    status.Update(s => { s.State = "faulted"; s.LastError = ex.Message; });
+                    log.LogError(ex, "could not start bridge");
+                    return;
                 }
-                RevertHidHide(exe);
-                status.Update(s => { s.State = "stopped"; s.VirtualDevice = null; s.FfbActive = false; });
-                return;
-            }
+                var started = DateTime.UtcNow;
+                _cleanupPending = true;
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
 
-            var code = proc.ExitCode;
-            failures++;
+                try { await proc.WaitForExitAsync(stopping); }
+                catch (OperationCanceledException) { /* service is stopping */ }
 
-            if (code == ExitWheelGone || _wheelGone || failures > MaxRestartsBeforeGivingUp)
-            {
-                var why = code == ExitWheelGone || _wheelGone
-                    ? "physical G25 disconnected"
-                    : $"bridge failed to start {failures} times";
-                log.LogWarning("stopping the service: {Why}", why);
-                RevertHidHide(exe);
+                if (stopping.IsCancellationRequested)
+                {
+                    status.Update(s => s.State = "stopping");
+                    try { stopEvent.Set(); } catch { }
+                    if (!proc.WaitForExit(10_000))
+                    {
+                        log.LogWarning("bridge did not stop in 10s; killing");
+                        try { proc.Kill(entireProcessTree: true); } catch { }
+                        try { proc.WaitForExit(5_000); } catch { }
+                    }
+                    return;   // finally: revert HidHide, stop the wheel
+                }
+
+                var code = proc.ExitCode;
+                if (DateTime.UtcNow - started >= HealthyRun) failures = 0;
+                failures++;
+
+                // Whatever state the worker died in, the wheel must not keep a
+                // force or stay hidden while we wait to restart it.
+                CleanUpAfterWorker(exe);
+
+                if (code == ExitWheelGone || _wheelGone || failures > MaxRestartsBeforeGivingUp)
+                {
+                    var why = code == ExitWheelGone || _wheelGone
+                        ? "physical G25 disconnected"
+                        : $"bridge failed {failures} times in a row";
+                    log.LogWarning("stopping the service: {Why}", why);
+                    status.Update(s =>
+                    {
+                        s.State = "stopped";
+                        s.LastError = why;
+                        s.VirtualDevice = null;
+                        s.FfbActive = false;
+                    });
+                    lifetime.StopApplication();   // SCM -> Stopped; tray shows the mode off
+                    return;
+                }
+
                 status.Update(s =>
                 {
-                    s.State = "stopped";
-                    s.LastError = why;
+                    s.State = "restarting";
+                    s.Restarts++;
+                    s.LastError ??= $"bridge exited with code {code}";
                     s.VirtualDevice = null;
                     s.FfbActive = false;
                 });
-                lifetime.StopApplication();   // SCM -> Stopped; tray shows G29 mode off
-                return;
+                log.LogWarning("bridge exited ({Code}); restart {N}", code, failures);
+
+                var wait = Backoff[Math.Min(failures - 1, Backoff.Length - 1)];
+                try { await Task.Delay(wait, stopping); } catch (OperationCanceledException) { }
             }
-
-            status.Update(s =>
-            {
-                s.State = "restarting";
-                s.Restarts++;
-                s.LastError ??= $"bridge exited with code {code}";
-                s.VirtualDevice = null;
-                s.FfbActive = false;
-            });
-            log.LogWarning("bridge exited ({Code}); restart {N}", code, failures);
-
-            var wait = Backoff[Math.Min(failures - 1, Backoff.Length - 1)];
-            try { await Task.Delay(wait, stopping); } catch (OperationCanceledException) { }
         }
+        finally
+        {
+            // Every way out (stop during a run, during the restart backoff, or
+            // giving up) leaves the G25 visible and without force. Both steps
+            // are no-ops when the worker already cleaned up after itself.
+            if (stopping.IsCancellationRequested || _cleanupPending)
+                CleanUpAfterWorker(exe);
+            status.Update(s => { if (s.State != "stopped") s.State = "stopped"; s.VirtualDevice = null; s.FfbActive = false; });
+        }
+    }
+
+    private bool _cleanupPending = true;
+
+    // Revert a cloak the worker may have left, then zero the wheel's force:
+    // after a kill or a crash nothing else sends StopAll.
+    private void CleanUpAfterWorker(string exe)
+    {
+        RunHelper(exe, "hidhide-revert");
+        RunHelper(exe, "stop-wheel");
+        _cleanupPending = false;
     }
 
     private static IEnumerable<string> BuildArgs(Config cfg, int wheelRange, string stopEventName, string? userSid)
@@ -148,6 +179,9 @@ sealed partial class BridgeWorker(
         yield return wheelRange.ToString(CultureInfo.InvariantCulture);
         yield return "--stop-event";
         yield return stopEventName;
+        // Orphan guard: the worker stops if this service process dies.
+        yield return "--parent-pid";
+        yield return Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
         if (!string.IsNullOrEmpty(userSid))
         {
             yield return "--user-sid";
@@ -172,6 +206,9 @@ sealed partial class BridgeWorker(
         yield return wheelRange.ToString(CultureInfo.InvariantCulture);
         yield return "--stop-event";
         yield return stopEventName;
+        // Orphan guard: the worker stops if this service process dies.
+        yield return "--parent-pid";
+        yield return Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
         if (!string.IsNullOrEmpty(userSid))
         {
             yield return "--user-sid";
@@ -180,7 +217,7 @@ sealed partial class BridgeWorker(
         if (cfg.Log)
         {
             yield return "--log";
-            yield return Quote(PidLogPath());
+            yield return PidLogPath();
         }
         if (cfg.FfbGainPercent != 100)
         {
@@ -196,8 +233,6 @@ sealed partial class BridgeWorker(
         if (!cfg.ForwardButtons) yield return "--no-buttons";
         if (!cfg.ForwardHat) yield return "--no-hat";
     }
-
-    private static string Quote(string value) => value.Contains(' ') ? $"\"{value}\"" : value;
 
     // %ProgramData%\g25vg29\pid-wheel.log, rewritten on every start.
     private static string PidLogPath()
@@ -227,7 +262,13 @@ sealed partial class BridgeWorker(
         {
             using var users = Microsoft.Win32.RegistryKey.OpenBaseKey(
                 Microsoft.Win32.RegistryHive.Users, Microsoft.Win32.RegistryView.Default);
-            foreach (var sid in users.GetSubKeyNames())
+            // The user at the console first: with several profiles loaded (fast
+            // user switching, runas, service accounts) the first hive found is
+            // not necessarily the person using the wheel.
+            var names = users.GetSubKeyNames().ToList();
+            if (ConsoleUser.Sid() is { } consoleSid && names.Remove(consoleSid))
+                names.Insert(0, consoleSid);
+            foreach (var sid in names)
             {
                 if (sid.StartsWith(".DEFAULT", StringComparison.OrdinalIgnoreCase) ||
                     sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) ||
@@ -256,23 +297,27 @@ sealed partial class BridgeWorker(
         return new TrayInfo(candidateSid, null);
     }
 
-    // If the worker was killed rather than exiting cleanly, its HidHide cloak
-    // may still be in place. A no-op when the worker already reverted.
-    private void RevertHidHide(string exe)
+    // Short worker helper commands (hidhide-revert, stop-wheel). Each is a
+    // no-op when there is nothing to do.
+    private void RunHelper(string exe, string command)
     {
         try
         {
-            using var p = Process.Start(new ProcessStartInfo(exe, "hidhide-revert")
+            using var p = Process.Start(new ProcessStartInfo(exe, command)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WorkingDirectory = AppContext.BaseDirectory,
             });
-            p?.WaitForExit(20_000);
+            if (p != null && !p.WaitForExit(20_000))
+            {
+                log.LogWarning("{Command} did not finish in 20 s", command);
+                try { p.Kill(); } catch { }
+            }
         }
         catch (Exception ex)
         {
-            log.LogWarning(ex, "hidhide-revert failed");
+            log.LogWarning(ex, "{Command} failed", command);
         }
     }
 
@@ -298,7 +343,9 @@ sealed partial class BridgeWorker(
             });
         else if (line.StartsWith("Creating virtual wheel:", StringComparison.Ordinal))
             status.Update(s => s.VirtualDevice = line["Creating virtual wheel:".Length..].Trim());
-        else if (isError && (line.Contains("error", StringComparison.OrdinalIgnoreCase) || line.Contains("failed", StringComparison.OrdinalIgnoreCase)))
+        // The worker writes problems to stderr (PID mode logs everything else
+        // to stdout); keep the latest as the status error.
+        else if (isError && !line.Contains("reconnected", StringComparison.OrdinalIgnoreCase))
             status.Update(s => s.LastError = line);
     }
 

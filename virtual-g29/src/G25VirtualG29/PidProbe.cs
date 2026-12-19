@@ -66,6 +66,10 @@ static partial class Program
             ctx.InstallDriver();
         }
 
+        // A worker killed earlier (crash, hard stop) may have left its virtual
+        // wheel behind; games would then see two.
+        if (!options.KeepExisting) PurgeStaleVirtualWheels(PidWheelVendorId, PidWheelProductId);
+
         // Joystick top-level collection: pid.dll's effect enumerator crashes on
         // a Gamepad TLC (HIDMaestro AddPidFfbBlock). X is the wheel and Y the
         // clutch; Z/Rz accelerator/brake. Sticks, not loose axes: they sit in
@@ -101,16 +105,20 @@ static partial class Program
         SetUserOemName(options.UserSid, log);
         log.Line($"Virtual wheel created (backend {profile.Backend}).");
 
-        // HidHide (below) hides the G25 from other processes only; this one is
-        // whitelisted, so it can keep the G25 output open.
-        PidForceFeedback? ffb = null;
-        if (drive)
-        {
-            ffb = new PidForceFeedback(log, options.WheelRangeDegrees, ffbGain, invertFfb);
-        }
-        using var ffbScope = ffb;
+        // Declaration order is teardown order in reverse, and it matters:
+        // on the way out the force must stop (ffb) before the G25 output lock
+        // is released and before HidHide shows the wheel to games again.
+        //
+        // Hide the physical G25 so games bind the virtual wheel only. HidHide
+        // only hides native-mode nodes, so switch a compatibility-mode wheel
+        // first. This process is whitelisted and keeps using the wheel.
+        if (options.HideLocalG25 && !G25Source.EnsureNativeMode(TimeSpan.FromSeconds(10)))
+            log.Error("No G25 in native mode (046D:C299) to hide yet.");
+        using var hidHide = options.HideLocalG25 ? HidHide.Cloak(Environment.ProcessPath ?? "") : null;
+
         // Serialise G25 output with g25tray / g25ff.dll / g25tool, as the G29 bridge does.
         using var writerLock = drive ? AcquireWriterLock() : null;
+        using var ffb = drive ? new PidForceFeedback(log, options.WheelRangeDegrees, ffbGain, invertFfb) : null;
         // Tray "Maximum rotation" changes, applied live (SET_RANGE only).
         using var rangeWatcher = ffb != null && !string.IsNullOrEmpty(options.UserSid)
             ? TrayRangeWatcher.Start(options.UserSid!, options.WheelRangeDegrees, ffb.SetRange, Shutdown.Token)
@@ -120,13 +128,16 @@ static partial class Program
         var handlerErrors = 0;
         wheel.OutputReceived += (_, packet) =>
         {
-            // Log first: a failure in the force-feedback path must not hide the report.
-            reports.Enqueue(packet);
-            try { ffb?.Handle(packet); }
+            try
+            {
+                // Log first: a failure in the force-feedback path must not hide the report.
+                reports.Enqueue(packet);
+                ffb?.Handle(packet);
+            }
             catch (Exception ex)
             {
                 if (Interlocked.Increment(ref handlerErrors) <= 5)
-                    log.Line($"ERROR handling report 0x{packet.ReportId:X2}: {ex}");
+                    log.Error($"ERROR handling report 0x{packet.ReportId:X2}: {ex}");
             }
         };
 
@@ -137,9 +148,6 @@ static partial class Program
         wheel.PublishPidState(effectBlockIndex: 0,
                               flags: PidStateFlags.ActuatorsEnabled | PidStateFlags.ActuatorPower);
 
-        // Hide the physical G25 so games bind the virtual wheel only.
-        using var hidHide = options.HideLocalG25 ? HidHide.Cloak(Environment.ProcessPath ?? "") : null;
-
         log.Plain("Bridge is running (PID wheel" + (ffb != null ? ", force feedback to the G25)." : ", logging only)."));
         log.Line(ffb != null
             ? "Game force feedback is played on the G25."
@@ -148,7 +156,13 @@ static partial class Program
 
         G25Source? source = null;
         try { source = G25Source.Open(TimeSpan.FromSeconds(10)); log.Line($"Forwarding input from {source.Name}"); }
-        catch (Exception ex) { log.Line($"No G25 input ({ex.Message}); the virtual wheel stays centred."); }
+        catch (Exception ex)
+        {
+            // pid-wheel is useless without the wheel: exit so the service can
+            // retry and report it, instead of idling with a dead virtual wheel.
+            if (drive) { log.Error($"No G25 input: {ex.Message}"); return 1; }
+            log.Line($"No G25 input ({ex.Message}); the virtual wheel stays centred.");
+        }
 
         using (source)
         {
@@ -352,6 +366,17 @@ sealed class ProbeLog : IDisposable
         }
     }
 
+    /// <summary>To stderr (the service records it as the last error) and the file.</summary>
+    public void Error(string message)
+    {
+        var stamp = DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+        lock (_gate)
+        {
+            Console.Error.WriteLine(message);
+            _file?.WriteLine($"{stamp} {message}");
+        }
+    }
+
     public void Line(string message)
     {
         var line = $"{DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)} {message}";
@@ -414,8 +439,20 @@ sealed class PidReportLogger
     {
         while (true)
         {
-            if (_queue.TryTake(out var item, 200)) Handle(item.Packet);
-            if (Stopwatch.GetElapsedTime(_windowStart) >= TimeSpan.FromSeconds(1)) Flush();
+            try
+            {
+                if (_queue.TryTake(out var item, 200)) Handle(item.Packet);
+                if (Stopwatch.GetElapsedTime(_windowStart) >= TimeSpan.FromSeconds(1)) Flush();
+            }
+            catch (ObjectDisposedException)
+            {
+                return;   // the wheel or the log went away at shutdown
+            }
+            catch (Exception ex)
+            {
+                // Logging must never take the worker down.
+                try { Console.Error.WriteLine($"PID report logger: {ex.Message}"); } catch { }
+            }
         }
     }
 

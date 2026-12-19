@@ -38,6 +38,7 @@ Source: "{#PackageDir}\bin\x86\g25ff.dll"; DestDir: "{app}\bin\x86"; Flags: igno
 Source: "{#PackageDir}\bin\x86\g25tool.exe"; DestDir: "{app}\bin\x86"; Flags: ignoreversion
 Source: "{#PackageDir}\bin\g25tray.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#PackageDir}\scripts\Register-G25FF.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "{#PackageDir}\scripts\Block-GHubWinUsb.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "{#PackageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
