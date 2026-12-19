@@ -345,7 +345,8 @@ sealed class PidReportLogger
 
     private static (string Name, string Detail, int? Magnitude) Decode(HMOutputPacket packet)
     {
-        var d = packet.Data.Span;
+        // An array, not a span: the local functions below capture it.
+        var d = packet.Data.ToArray();
         short S16(int at) => d.Length >= at + 2 ? (short)(d[at] | d[at + 1] << 8) : (short)0;
         ushort U16(int at) => d.Length >= at + 2 ? (ushort)(d[at] | d[at + 1] << 8) : (ushort)0;
         byte U8(int at) => d.Length > at ? d[at] : (byte)0;
