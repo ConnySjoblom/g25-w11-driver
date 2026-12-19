@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Phase 0 of docs/pid-ffb-wheel.md: a virtual HID PID wheel that games drive
-// through Windows' own pid.dll, with every force-feedback report logged and
-// nothing sent to the G25. Answers whether a game (Le Mans Ultimate with Easy
-// Anti-Cheat) creates effects on such a device and what it sends.
+// docs/pid-ffb-wheel.md: a virtual HID PID wheel that games drive through
+// Windows' own pid.dll. pid-probe (Phase 0) logs every force-feedback report
+// and sends nothing to the G25; pid-wheel (Phase 1) also plays the effects on
+// the G25 (PidForceFeedback).
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -21,21 +21,35 @@ static partial class Program
     const ushort PidWheelProductId = 0x0001;
     const string PidWheelName = "G25 PID Wheel (probe)";
 
-    static int PidProbe(string[] args)
+    static int PidProbe(string[] args) => RunPidWheel(args, drive: false);
+    static int PidWheel(string[] args) => RunPidWheel(args, drive: true);
+
+    static int RunPidWheel(string[] args, bool drive)
     {
+        var command = drive ? "pid-wheel" : "pid-probe";
         if (!IsAdministrator())
-            return Fail("pid-probe must run as Administrator because HIDMaestro creates a virtual HID device.");
+            return Fail($"{command} must run as Administrator because HIDMaestro creates a virtual HID device.");
 
         string? logPath = null;
+        var ffbGain = 1.0;
+        var invertFfb = false;
         var rest = new List<string>();
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i].Equals("--log", StringComparison.OrdinalIgnoreCase)) logPath = RequireValue(args, ref i, "--log");
+            else if (args[i].Equals("--ffb-gain", StringComparison.OrdinalIgnoreCase))
+            {
+                var value = RequireValue(args, ref i, "--ffb-gain");
+                if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var percent) || percent is < 0 or > 200)
+                    return Fail("--ffb-gain takes a percentage, 0..200.");
+                ffbGain = percent / 100.0;
+            }
+            else if (args[i].Equals("--invert-ffb", StringComparison.OrdinalIgnoreCase)) invertFfb = true;
             else rest.Add(args[i]);
         }
         var options = ParseOptions(rest.ToArray());
         logPath ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-            $"g25-pid-probe-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+            $"g25-{command}-{DateTime.Now:yyyyMMdd-HHmmss}.log");
 
         RegisterShutdownSignals(options);
         using var log = new ProbeLog(logPath);
@@ -81,8 +95,21 @@ static partial class Program
         ctx.FinalizeNames();
         log.Line($"Virtual wheel created (backend {profile.Backend}).");
 
-        var reports = new PidReportLogger(log, wheel);
-        wheel.OutputReceived += (_, packet) => reports.Enqueue(packet);
+        // HidHide (below) hides the G25 from other processes only; this one is
+        // whitelisted, so it can keep the G25 output open.
+        PidForceFeedback? ffb = null;
+        if (drive)
+        {
+            ffb = new PidForceFeedback(log, options.WheelRangeDegrees, ffbGain, invertFfb);
+        }
+        using var ffbScope = ffb;
+
+        var reports = new PidReportLogger(log, wheel, skipConstantForce: ffb != null);
+        wheel.OutputReceived += (_, packet) =>
+        {
+            ffb?.Handle(packet);
+            reports.Enqueue(packet);
+        };
 
         // Pool and state the driver serves to pid.dll's feature reads. The
         // driver allocates effect block indexes itself on Create New Effect.
@@ -94,7 +121,9 @@ static partial class Program
         // Hide the physical G25 so games bind the virtual wheel only.
         using var hidHide = options.HideLocalG25 ? HidHide.Cloak(Environment.ProcessPath ?? "") : null;
 
-        log.Line("Live. Nothing is sent to the G25 in this mode: the wheel will not move.");
+        log.Line(ffb != null
+            ? "Live. Game force feedback is played on the G25. Hold the wheel lightly the first time."
+            : "Live. Nothing is sent to the G25 in this mode: the wheel will not move.");
         log.Line("Test: run 'g25-virtual-g29 pid-test' in a second terminal, or start the game. Ctrl+C stops.");
 
         G25Source? source = null;
@@ -127,15 +156,30 @@ static partial class Program
     static int PidTest(string[] args)
     {
         var seconds = 5;
-        for (var i = 0; i < args.Length - 1; i++)
-            if (args[i] is "--seconds" && int.TryParse(args[i + 1], out var n)) seconds = Math.Clamp(n, 1, 60);
+        int? push = null;
+        var physical = false;
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i] is "--seconds" && i + 1 < args.Length && int.TryParse(args[i + 1], out var n)) seconds = Math.Clamp(n, 1, 60);
+            if (args[i] is "--push")
+            {
+                push = 3000;
+                if (i + 1 < args.Length && int.TryParse(args[i + 1], out var m)) push = Math.Clamp(m, -10000, 10000);
+                if (!args.Contains("--seconds")) seconds = 2;
+            }
+            if (args[i] is "--g25") physical = true;
+        }
+        // --g25: the real wheel (046D:C299) through g25ff.dll, as a reference
+        // for which way a given force turns it.
+        var (vid, pid) = physical ? ((ushort)0x046D, (ushort)0xC299) : (PidWheelVendorId, PidWheelProductId);
 
         using var di = new DirectInput();
         var device = di.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.ForceFeedback)
-            .FirstOrDefault(d => ProductMatches(d.ProductGuid, PidWheelVendorId, PidWheelProductId));
+            .FirstOrDefault(d => ProductMatches(d.ProductGuid, vid, pid));
         if (device == null)
         {
-            Console.Error.WriteLine("No force-feedback DirectInput device 1209:0001 found. Is 'pid-probe' running?");
+            Console.Error.WriteLine($"No force-feedback DirectInput device {vid:X4}:{pid:X4} found." +
+                                    (physical ? " Stop the bridge first so the G25 is not hidden." : " Is 'pid-probe' or 'pid-wheel' running?"));
             foreach (var d in di.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.AllDevices))
                 Console.Error.WriteLine($"  seen: {d.InstanceName} ({d.ProductGuid})");
             return 1;
@@ -182,7 +226,9 @@ static partial class Program
 
             using var effect = new Effect(joystick, EffectGuid.ConstantForce, parameters);
             effect.Start(1);
-            Console.WriteLine($"Effect created and started. Streaming a 0.5 Hz sine at 400 Hz for {seconds} s...");
+            Console.WriteLine(push is int p0
+                ? $"Effect created and started. Holding magnitude {p0} (direction -1, like LMU) for {seconds} s: note which way the wheel turns."
+                : $"Effect created and started. Streaming a 0.5 Hz sine at 400 Hz for {seconds} s...");
 
             var sw = Stopwatch.StartNew();
             var updates = 0;
@@ -190,7 +236,7 @@ static partial class Program
             while (sw.Elapsed.TotalSeconds < seconds)
             {
                 var t = sw.Elapsed.TotalSeconds;
-                ((ConstantForce)parameters.Parameters).Magnitude = (int)Math.Round(5000 * Math.Sin(2 * Math.PI * 0.5 * t));
+                ((ConstantForce)parameters.Parameters).Magnitude = push ?? (int)Math.Round(5000 * Math.Sin(2 * Math.PI * 0.5 * t));
                 effect.SetParameters(parameters, EffectParameterFlags.TypeSpecificParameters | EffectParameterFlags.NoRestart);
                 updates++;
                 next += 2.5;                   // ms
@@ -286,15 +332,21 @@ sealed class PidReportLogger
         public string Last = "";
     }
 
-    public PidReportLogger(ProbeLog log, HMController wheel)
+    private readonly bool _skipConstantForce;
+
+    /// <param name="skipConstantForce">Leave out Set Constant Force (pid-wheel
+    /// logs its own per-second force stats instead).</param>
+    public PidReportLogger(ProbeLog log, HMController wheel, bool skipConstantForce = false)
     {
         _log = log;
         _wheel = wheel;
+        _skipConstantForce = skipConstantForce;
         new Thread(Run) { IsBackground = true, Name = "PID report logger" }.Start();
     }
 
     public void Enqueue(HMOutputPacket packet)
     {
+        if (_skipConstantForce && packet.Source == HMOutputSource.HidOutput && packet.ReportId == 0x15) return;
         // Copy: the packet's memory may be reused after the callback returns.
         var copy = new HMOutputPacket(packet.Source, packet.ReportId, packet.Data.ToArray(), packet.SeqNo);
         if (!_queue.TryAdd((copy, Stopwatch.GetTimestamp())))

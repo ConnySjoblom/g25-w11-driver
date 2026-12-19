@@ -75,6 +75,16 @@ void run() {
     check(g25_ffb_translate(1, stop_all_cmd.data(), 7, ffb.data(), 1) == 1, "translate stop-all");
     check(ffb[1] == 0xf3, "stop-all passes through in translate mode");
 
+    // Constant force: slot 0, level byte (force + 32768) >> 8, clamped.
+    std::array<std::uint8_t, 8> cf_out{};
+    g25_cmd_constant_force(0, cf_out.data());
+    check((cf_out == std::array<std::uint8_t, 8>{0, 0x11, 0x00, 0x80, 0, 0, 0, 0}), "constant force 0 -> 0x80");
+    g25_cmd_constant_force(32767, cf_out.data());
+    check(cf_out[3] == 0xff, "constant force max -> 0xff");
+    g25_cmd_constant_force(-100000, cf_out.data());
+    check(cf_out[3] == 0x00, "constant force clamps below -32768");
+    g25_cmd_constant_force(0, nullptr);
+
     check(std::strlen(g25_libg25_version()) > 0, "version string");
 }
 }

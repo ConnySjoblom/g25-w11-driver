@@ -54,6 +54,10 @@ LIBG25_API void g25_cmd_stop_all(uint8_t *out8);
 LIBG25_API void g25_cmd_disable_autocenter(uint8_t *out8);
 /* degrees 40..900. Returns 0 on success, -1 out of range. */
 LIBG25_API int32_t g25_cmd_set_range(int32_t degrees, uint8_t *out8);
+/* Constant force in slot 0. force is -32768..32767 (clamped), positive turns
+ * the wheel the way a positive DirectInput level does in g25ff.dll. The G25
+ * resolves it to 8 bits. Added in 0.2.0. */
+LIBG25_API void g25_cmd_constant_force(int32_t force, uint8_t *out8);
 
 /* Translate one force-feedback output report that the virtual G29 received into
  * zero or more 8-byte G25 output reports.

@@ -29,6 +29,7 @@ static partial class Program
                 "hidhide-revert" => HidHideRevert(),
                 "cleanup" => Cleanup(),
                 "pid-probe" => PidProbe(rest),
+                "pid-wheel" => PidWheel(rest),
                 "pid-test" => PidTest(rest),
                 "help" or "--help" or "-h" => Help(),
                 _ => Fail($"Unknown command: {command}")
@@ -54,7 +55,12 @@ static partial class Program
         Console.WriteLine("  cleanup                 Remove HIDMaestro virtual devices");
         Console.WriteLine("  pid-probe [options]     Virtual HID PID wheel (1209:0001); log game FFB reports, send nothing to the G25");
         Console.WriteLine("                          options: bridge options plus --log <path> (default: Desktop)");
+        Console.WriteLine("  pid-wheel [options]     Virtual HID PID wheel that plays game force feedback on the G25");
+        Console.WriteLine("                          --ffb-gain <0..200>  overall strength in percent (default 100)");
+        Console.WriteLine("                          --invert-ffb         flip the force direction");
         Console.WriteLine("  pid-test [--seconds N]  Play a streamed constant force on the pid-probe wheel via DirectInput");
+        Console.WriteLine("                          --push [M]  hold magnitude M (default 3000) instead of a sine");
+        Console.WriteLine("                          --g25       use the real G25 (through g25ff.dll) instead");
         Console.WriteLine();
         Console.WriteLine("Bridge options:");
         Console.WriteLine("  --profile <id>          HIDMaestro profile, default logitech-g29-usbip");

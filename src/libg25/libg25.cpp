@@ -66,6 +66,12 @@ int32_t g25_cmd_set_range(int32_t degrees, uint8_t *out8) {
     }
 }
 
+void g25_cmd_constant_force(int32_t force, uint8_t *out8) {
+    if (out8 == nullptr) return;
+    const auto clamped = static_cast<std::int16_t>(std::clamp<int32_t>(force, -32768, 32767));
+    write_output(out8, g25::constant_force(clamped));
+}
+
 namespace {
 g25::Command passthrough(std::span<const std::uint8_t> payload) {
     g25::Command command{};
@@ -112,6 +118,6 @@ int32_t g25_ffb_translate(int32_t mode, const uint8_t *in, int32_t in_len, uint8
     return 1;
 }
 
-const char *g25_libg25_version(void) { return "0.1.0"; }
+const char *g25_libg25_version(void) { return "0.2.0"; }
 
 }
