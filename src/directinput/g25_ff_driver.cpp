@@ -97,7 +97,11 @@ public:
         if (error != ERROR_IO_PENDING)
             throw std::runtime_error(windows_error("WriteFile(virtual G29)", error));
         if (WaitForSingleObject(event.get(), 250) != WAIT_OBJECT_0) {
+            // The kernel completes a cancelled write into `operation` (on this
+            // stack) and signals `event`: wait for that before both go away.
             CancelIoEx(handle_.get(), &operation);
+            DWORD ignored{};
+            GetOverlappedResult(handle_.get(), &operation, &ignored, TRUE);
             throw std::runtime_error("virtual G29 HID write timed out");
         }
         if (!GetOverlappedResult(handle_.get(), &operation, &transferred, FALSE))
@@ -619,11 +623,24 @@ public:
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
         const auto found = effects_.find(handle);
         if (found == effects_.end()) return static_cast<HRESULT>(DIERR_NOTDOWNLOADED);
-        *status = found->second.playing ? DIEGES_PLAYING : 0;
+        // Finite effects otherwise only expire in build_commands, which runs
+        // while the wheel is open: report a finished one as stopped even when
+        // it is not (writer lock held elsewhere, device error).
+        *status = found->second.playing && !finished(found->second, Clock::now()) ? DIEGES_PLAYING : 0;
         return S_OK;
     }
 
 private:
+    // A playing effect whose duration x iterations has run out (the same rule
+    // build_commands applies).
+    static bool finished(const Effect& effect, Clock::time_point now) {
+        if (effect.duration == 0) return true;
+        if (effect.duration == INFINITE || effect.iterations == INFINITE) return false;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - effect.started).count()
+                           - static_cast<long long>(effect.start_delay);
+        return elapsed >= 0 &&
+               static_cast<std::uint64_t>(elapsed) / effect.duration >= effect.iterations;
+    }
     bool valid_device(DWORD id) const { return hardware_ && id == active_external_id_; }
     // The game wants forces. The worker thread opens the wheel: it owns the
     // writer lock, which must be taken and released on one thread.
@@ -850,7 +867,13 @@ private:
                 for (unsigned slot = 0; slot < desired.size(); ++slot) {
                     if (desired[slot] == last_[slot]) continue;
                     auto command = desired[slot].value_or(stop_force_slot(slot));
-                    if (desired[slot] && last_[slot])
+                    // The update opcode (0x?C) only applies to a slot that is
+                    // playing. A stop form (0x?3: zero gain/saturation, or an
+                    // explicit stop) is neither "playing" before nor to be
+                    // turned into an update: after one, a new force must be
+                    // started again (0x?1), or the slot stays silent.
+                    const auto is_stop = [](const Command& c) { return (c[0] & 0x0fu) == 0x03u; };
+                    if (desired[slot] && !is_stop(*desired[slot]) && last_[slot] && !is_stop(*last_[slot]))
                         command[0] = static_cast<std::uint8_t>((command[0] & 0xf0u) | 0x0cu);
                     auto* transport = hardware_->connection.output ? hardware_->connection.transport.get() : nullptr;
                     auto* g29 = hardware_->connection.g29.get();

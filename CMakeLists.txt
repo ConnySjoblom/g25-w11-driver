@@ -103,7 +103,7 @@ if(G25_BUILD_TOOL)
     src/device/g25_device.cpp
     src/device/directinput_probe.cpp)
   target_compile_definitions(g25_windows PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-  target_link_libraries(g25_windows PUBLIC g25_protocol hid setupapi dinput8 dxguid ole32 PRIVATE g25_warnings)
+  target_link_libraries(g25_windows PUBLIC g25_protocol hid setupapi advapi32 dinput8 dxguid ole32 PRIVATE g25_warnings)
   add_executable(g25tool src/app/main.cpp)
   target_link_libraries(g25tool PRIVATE g25_windows g25_warnings)
   if(MINGW)
