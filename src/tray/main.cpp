@@ -28,7 +28,8 @@ std::wstring applied_path;
 std::wstring pending_path;
 int applied_rotation{};
 bool g25_present{};   // a physical G25 was enumerable at the last check (hidden by HidHide in G29 mode)
-bool start_when_stopped{};   // switching modes: start the service again once it has stopped
+bool start_when_stopped{};
+bool resume_at_login{};      // the last session left a mode on: start it once the G25 is ready   // switching modes: start the service again once it has stopped
 int restart_polls{};
 enum class ApplyResult { complete, retry, retry_slow };
 
@@ -121,7 +122,17 @@ ApplyResult apply_to_wheel() {
 }
 
 void apply_or_retry(HWND window) {
-    switch (apply_to_wheel()) {
+    const auto result = apply_to_wheel();
+    // Turn the remembered mode back on once the G25 is in native mode and set up.
+    if (resume_at_login && result == ApplyResult::complete && g25_present) {
+        resume_at_login = false;
+        if (vg29::status().run == vg29::RunState::stopped) {
+            vg29::start();
+            SetTimer(window, timer_id, 2000, nullptr);
+            return;
+        }
+    }
+    switch (result) {
     case ApplyResult::retry:      SetTimer(window, timer_id, 1000, nullptr); break;
     case ApplyResult::retry_slow: SetTimer(window, timer_id, 4000, nullptr); break; // e.g. wheel held by a game
     case ApplyResult::complete:   KillTimer(window, timer_id); break;
@@ -184,6 +195,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     switch (message) {
     case WM_CREATE:
         settings = read_user_settings();
+        resume_at_login = settings.virtual_wheel_on && vg29::presence() == vg29::Presence::installed;
         add_icon(window);
         PostMessageW(window, WM_TIMER, timer_id, 0);
         return 0;
@@ -235,10 +247,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 ? (st.pid_mode ? VirtualWheel::pid : VirtualWheel::g29) : settings.virtual_wheel;
             if (up && running_mode == wanted) {
                 vg29::stop();                         // clicking the checked mode turns it off
+                settings.virtual_wheel_on = false;
+                (void)write_user_settings(settings);
             } else if (!up && !g25_present) {
                 status = L"Connect the G25 before enabling a virtual wheel";
             } else {
                 settings.virtual_wheel = wanted;
+                settings.virtual_wheel_on = true;     // turned back on at the next login
                 (void)write_user_settings(settings);  // the service reads it at start
                 if (up) {
                     vg29::stop();

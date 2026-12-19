@@ -113,7 +113,10 @@ strength 100%), so lower LMU's FFB strength if it feels clipped.
 - [x] Tray: "PID Wheel Mode" and "G29 Mode" entries; picking one restarts the
       service in that mode, clicking the checked one turns it off.
 - [x] Device renamed "G25 PID Wheel" (was "(probe)"): rebind once.
+- [x] Tray remembers the mode (`VirtualWheelOn`) and turns it back on at
+      login once the G25 is ready.
 - [ ] Validate the tray / service flow on the test PC.
+- [ ] Before the release: turn the worker log (`pid-wheel.log`) off by default.
 - [x] Docs (virtual-g29/README.md).
 
 ## Risks and unknowns

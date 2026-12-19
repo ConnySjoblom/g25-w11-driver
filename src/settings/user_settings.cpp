@@ -25,6 +25,7 @@ UserSettings read_user_settings() noexcept {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, settings_path, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
         return result;
     const int rotation = read_dword(key, L"Rotation", result.rotation);
+    result.virtual_wheel_on = read_dword(key, L"VirtualWheelOn", 0) != 0;
     wchar_t mode[16]{};
     DWORD mode_size = sizeof(mode);
     if (RegGetValueW(key, nullptr, L"VirtualWheel", RRF_RT_REG_SZ, nullptr, mode, &mode_size) == ERROR_SUCCESS &&
@@ -47,7 +48,10 @@ bool write_user_settings(const UserSettings& settings) noexcept {
     const wchar_t* mode = settings.virtual_wheel == VirtualWheel::pid ? L"pid" : L"g29";
     const auto b = RegSetValueExW(key, L"VirtualWheel", 0, REG_SZ, reinterpret_cast<const BYTE*>(mode),
                                   static_cast<DWORD>((wcslen(mode) + 1) * sizeof(wchar_t)));
+    const DWORD on = settings.virtual_wheel_on ? 1 : 0;
+    const auto c = RegSetValueExW(key, L"VirtualWheelOn", 0, REG_DWORD,
+                                  reinterpret_cast<const BYTE*>(&on), sizeof(on));
     RegCloseKey(key);
-    return a == ERROR_SUCCESS && b == ERROR_SUCCESS;
+    return a == ERROR_SUCCESS && b == ERROR_SUCCESS && c == ERROR_SUCCESS;
 }
 }
