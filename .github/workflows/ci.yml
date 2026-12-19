@@ -22,8 +22,8 @@ jobs:
             build: release-x86
             test: release-x86
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         if: matrix.arch == 'x64'
         with:
           dotnet-version: '10.0.x'
@@ -34,6 +34,8 @@ jobs:
         if: matrix.arch == 'x64'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # fail on a failing exe, not just the last one
+          $ErrorActionPreference = 'Stop'
           $libg25 = (Get-ChildItem -Recurse -Filter libg25.dll build/${{ matrix.configure }} | Select-Object -First 1).FullName
           dotnet build virtual-g29/src/G25VirtualG29/G25VirtualG29.csproj -c Release "-p:Libg25Dll=$libg25"
           dotnet build virtual-g29/src/G25VirtualG29Service/G25VirtualG29Service.csproj -c Release
@@ -42,7 +44,7 @@ jobs:
     name: Portable core
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cmake -S . -B build -DG25_BUILD_TOOL=OFF -DG25_BUILD_DIRECTINPUT=OFF -DG25_BUILD_TRAY=OFF -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel
       - run: ctest --test-dir build --output-on-failure
