@@ -440,7 +440,11 @@ public:
         try { result = download_effect(external_id, type, handle, input, flags); }
         catch (const std::bad_alloc&) { result = E_OUTOFMEMORY; }
         catch (...) { result = DIERR_GENERIC; }
-        if (input) {
+        if (input && !download_shape_changed(type, input, flags, result)) {
+            // Same shape as last time (a game streaming magnitude updates):
+            // counted in the per-second summary instead. OutputDebugString
+            // waits for DebugView, so a line per update stalls the game.
+        } else if (input) {
             trace(L"DownloadEffect type=%lu dwSize=%lu dwFlags=0x%lx cAxes=%lu axis0=%ld dir0=%ld "
                   L"cbParams=%lu envelope=%d duration=%lu gain=%lu flags=0x%lx -> hr=0x%08lx",
                   static_cast<unsigned long>(type), static_cast<unsigned long>(input->dwSize),
@@ -455,6 +459,16 @@ public:
                   static_cast<unsigned long>(type), static_cast<unsigned long>(result));
         }
         return result;
+    }
+    bool download_shape_changed(DWORD type, LPCDIEFFECT input, DWORD flags, HRESULT result) {
+        const auto direction = input->cAxes && input->rglDirection ? input->rglDirection[0] : -99999L;
+        const DownloadShape shape{type, input->dwFlags, input->cAxes, direction,
+                                  input->cbTypeSpecificParams, input->lpEnvelope != nullptr,
+                                  input->dwDuration, input->dwGain, flags, result};
+        std::lock_guard lock(trace_mutex_);
+        if (result == S_OK && shape == last_download_shape_) return false;
+        last_download_shape_ = shape;
+        return true;
     }
     HRESULT download_effect(DWORD external_id, DWORD type, LPDWORD handle,
                             LPCDIEFFECT input, DWORD flags) {
@@ -536,6 +550,24 @@ public:
 
         std::lock_guard lock(mutex_);
         if (!valid_device(external_id)) return DIERR_NOTINITIALIZED;
+        ++stats_.downloads;
+        if (candidate.kind == Kind::constant) {
+            const auto level = static_cast<long>(candidate.constant.lMagnitude) * candidate.direction;
+            ++stats_.constants;
+            stats_.min_level = std::min(stats_.min_level, level);
+            stats_.max_level = std::max(stats_.max_level, level);
+            stats_.sum_abs_level += level < 0 ? -level : level;
+            if (level >= DI_FFNOMINALMAX || level <= -DI_FFNOMINALMAX) ++stats_.clipped;
+            const int sign = level > 0 ? 1 : level < 0 ? -1 : 0;
+            if (sign && stats_.last_sign && sign != stats_.last_sign) ++stats_.sign_flips;
+            if (sign) stats_.last_sign = sign;
+            const auto now = Clock::now();
+            if (stats_.last_constant != Clock::time_point{}) {
+                const auto gap = std::chrono::duration_cast<std::chrono::microseconds>(now - stats_.last_constant).count();
+                stats_.max_gap_us = std::max<long long>(stats_.max_gap_us, gap);
+            }
+            stats_.last_constant = now;
+        }
         if (*handle) {
             const auto existing = effects_.find(*handle);
             if (existing == effects_.end()) return static_cast<HRESULT>(DIERR_NOTDOWNLOADED);
@@ -831,7 +863,31 @@ private:
                     catch (...) { failed = true; }
                     lock.lock();
                     if (failed) { drop_connection(lock, L"HID write failed"); break; }
+                    ++stats_.writes;
+                    if (slot == 0 && desired[0]) {
+                        const auto byte = (*desired[0])[2];
+                        if (byte == 0x00 || byte == 0xff) ++stats_.saturated_writes;
+                    }
                     last_[slot] = desired[slot];
+                }
+            }
+            if (const auto now = Clock::now(); now - stats_at_ >= std::chrono::seconds(1)) {
+                Stats stats = stats_;
+                stats_ = Stats{};
+                stats_.last_sign = stats.last_sign;
+                stats_.last_constant = stats.last_constant;
+                const auto window_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - stats_at_).count();
+                stats_at_ = now;
+                if (stats.downloads || stats.writes) {
+                    lock.unlock();
+                    trace(L"stats %lldms: updates=%u constant=%u level min=%ld max=%ld avg|%ld| "
+                          L"clipped=%u flips=%u max_gap=%lldus hid_writes=%u saturated=%u",
+                          static_cast<long long>(window_ms), stats.downloads, stats.constants,
+                          stats.constants ? stats.min_level : 0L, stats.constants ? stats.max_level : 0L,
+                          stats.constants ? static_cast<long>(stats.sum_abs_level / stats.constants) : 0L,
+                          stats.clipped, stats.sign_flips, stats.max_gap_us, stats.writes,
+                          stats.saturated_writes);
+                    lock.lock();
                 }
             }
             wake_.wait_for(lock, std::chrono::milliseconds(4));
@@ -880,6 +936,27 @@ private:
     bool paused_{};
     bool actuators_{true};
     bool hardware_failed_{};             // last open or write failed; the worker retries
+    struct Stats {
+        unsigned downloads{}, constants{}, clipped{}, sign_flips{}, writes{}, saturated_writes{};
+        long min_level{std::numeric_limits<long>::max()};
+        long max_level{std::numeric_limits<long>::min()};
+        long long sum_abs_level{}, max_gap_us{};
+        int last_sign{};
+        Clock::time_point last_constant{};
+    };
+    struct DownloadShape {
+        DWORD type{}, effect_flags{}, axes{};
+        LONG direction{};
+        DWORD params_size{};
+        bool envelope{};
+        DWORD duration{}, gain{}, flags{};
+        HRESULT result{};
+        bool operator==(const DownloadShape&) const = default;
+    };
+    Stats stats_{};                      // per-second summary, guarded by mutex_
+    Clock::time_point stats_at_{Clock::now()};
+    std::mutex trace_mutex_;
+    std::optional<DownloadShape> last_download_shape_;
     bool want_output_{};                 // the game has played an effect or sent a command
     Clock::time_point retry_at_{};       // earliest next attempt to open the wheel
     Clock::time_point paused_at_{};
