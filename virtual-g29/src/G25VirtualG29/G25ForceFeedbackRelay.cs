@@ -81,7 +81,7 @@ sealed class G25ForceFeedbackRelay : IDisposable
         var range = Libg25.SetRange(degrees);
         if (range == null) return;
         _rangeDegrees = degrees;
-        try { _commands.TryAdd(range); } catch (InvalidOperationException) { } catch (ObjectDisposedException) { }
+        try { _commands.TryAdd(range); } catch (InvalidOperationException) { }   // includes ObjectDisposedException
         Console.WriteLine($"Wheel range: {degrees} deg");
     }
 
@@ -150,9 +150,9 @@ sealed class G25ForceFeedbackRelay : IDisposable
                 if (!_commands.TryAdd(report)) Interlocked.Increment(ref _dropped);
         }
         // Shutdown race: the queue completed (or was disposed) after the check
-        // above. Reports from a game that is still running are simply dropped.
+        // above (ObjectDisposedException is one too). Reports from a game that
+        // is still running are simply dropped.
         catch (InvalidOperationException) { }
-        catch (ObjectDisposedException) { }
     }
 
     private void WriteLoop()
