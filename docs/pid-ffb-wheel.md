@@ -116,6 +116,12 @@ strength 100%), so lower LMU's FFB strength if it feels clipped.
 - [x] Tray remembers the mode (`VirtualWheelOn`) and turns it back on at
       login once the G25 is ready.
 - [ ] Validate the tray / service flow on the test PC.
+      - [x] PID Wheel Mode from the tray: service runs pid-wheel, LMU with EAC
+            drives it (7.5 min, 400 updates/s, ~330 G25 writes/s), tray
+            rotation (540 deg) applied at start.
+      - [x] Mode comes back on after a reboot.
+      - [ ] Rotation change while the mode is on.
+      - [ ] Turning the mode off; switching between PID and G29 mode.
 - [ ] Before the release: turn the worker log (`pid-wheel.log`) off by default.
 - [x] Docs (virtual-g29/README.md).
 
