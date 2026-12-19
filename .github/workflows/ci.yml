@@ -39,6 +39,9 @@ jobs:
           $libg25 = (Get-ChildItem -Recurse -Filter libg25.dll build/${{ matrix.configure }} | Select-Object -First 1).FullName
           dotnet build virtual-g29/src/G25VirtualG29/G25VirtualG29.csproj -c Release "-p:Libg25Dll=$libg25"
           dotnet build virtual-g29/src/G25VirtualG29Service/G25VirtualG29Service.csproj -c Release
+          # The PID effect engine against recorded pid.dll report patterns (no devices).
+          $exe = (Get-ChildItem -Recurse -Filter g25-virtual-g29.exe virtual-g29/src/G25VirtualG29/bin/Release | Select-Object -First 1).FullName
+          & $exe pid-selftest
 
   portable:
     name: Portable core

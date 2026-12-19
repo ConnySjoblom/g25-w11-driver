@@ -33,6 +33,7 @@ static partial class Program
                 "pid-probe" => PidProbe(rest),
                 "pid-wheel" => PidWheel(rest),
                 "pid-test" => PidTest(rest),
+                "pid-selftest" => PidSelfTest.Run(),
                 "help" or "--help" or "-h" => Help(),
                 _ => Fail($"Unknown command: {command}")
             };
@@ -68,9 +69,13 @@ static partial class Program
         Console.WriteLine("                          (also takes the bridge options, e.g. --wheel-range, --log <path>)");
         Console.WriteLine("                          --ffb-gain <0..200>  overall strength in percent (default 100)");
         Console.WriteLine("                          --invert-ffb         flip the force direction");
+        Console.WriteLine("  pid-selftest            Check the PID effect engine (no devices needed)");
         Console.WriteLine("  pid-test [--seconds N]  Play a streamed constant force on the pid-probe wheel via DirectInput");
         Console.WriteLine("                          --push [M]  hold magnitude M (default 3000) instead of a sine");
         Console.WriteLine("                          --g25       use the real G25 (through g25ff.dll) instead");
+        Console.WriteLine("                          --effect E  play one effect type instead (spring, damper, friction,");
+        Console.WriteLine("                                      inertia, sine, square, triangle, sawup, sawdown, ramp,");
+        Console.WriteLine("                                      envelope) or 'all' of them in turn");
         Console.WriteLine();
         Console.WriteLine("Bridge options:");
         Console.WriteLine("  --profile <id>          HIDMaestro profile, default logitech-g29-usbip");

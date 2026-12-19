@@ -59,6 +59,21 @@ LIBG25_API int32_t g25_cmd_set_range(int32_t degrees, uint8_t *out8);
  * resolves it to 8 bits. Added in 0.2.0. */
 LIBG25_API void g25_cmd_constant_force(int32_t force, uint8_t *out8);
 
+/* Hardware condition effects, the same encoders g25ff.dll uses. Boundaries
+ * and coefficients are -32768..32767 (clamped), clip (saturation) 0..65535;
+ * clip 0 gives the slot's stop form. Spring: slot 1, damper: slot 2,
+ * friction: slot 3. left_boundary > right_boundary is swapped. Added in 0.3.0. */
+LIBG25_API void g25_cmd_spring(int32_t left_boundary, int32_t right_boundary,
+                               int32_t left_coefficient, int32_t right_coefficient,
+                               int32_t clip, uint8_t *out8);
+LIBG25_API void g25_cmd_damper(int32_t left_coefficient, int32_t right_coefficient,
+                               int32_t clip, uint8_t *out8);
+LIBG25_API void g25_cmd_friction(int32_t left_coefficient, int32_t right_coefficient,
+                                 int32_t clip, uint8_t *out8);
+/* Stop one of the four slots (0..3) without touching the others. Returns 0,
+ * or -1 for a slot out of range. Added in 0.3.0. */
+LIBG25_API int32_t g25_cmd_stop_slot(int32_t slot, uint8_t *out8);
+
 /* Translate one force-feedback output report that the virtual G29 received into
  * zero or more 8-byte G25 output reports.
  *   mode   : 0 = passthrough (first 7 payload bytes -> one report, unchanged);
