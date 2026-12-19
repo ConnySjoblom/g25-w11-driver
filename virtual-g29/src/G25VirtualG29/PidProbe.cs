@@ -49,14 +49,16 @@ static partial class Program
         }
 
         // Joystick top-level collection: pid.dll's effect enumerator crashes on
-        // a Gamepad TLC (HIDMaestro AddPidFfbBlock). X is the wheel and the
-        // first force-feedback axis; Y/Z/Rz carry clutch/accelerator/brake.
+        // a Gamepad TLC (HIDMaestro AddPidFfbBlock). X is the wheel and Y the
+        // clutch; Z/Rz accelerator/brake. Sticks, not loose axes: they sit in
+        // a Physical collection, and only then does DirectInput mark X/Y as
+        // force-feedback actuators (the axes listed in the PID Set Effect
+        // report's Axes Enable). With loose AddAxis items pid-test found the
+        // device FFB-capable but with no actuator.
         var descriptor = new HidDescriptorBuilder()
             .Joystick()
-            .AddAxis(HMAxis.X, bits: 16)
-            .AddAxis(HMAxis.Y, bits: 16)
-            .AddAxis(HMAxis.Z, bits: 16)
-            .AddAxis(HMAxis.Rz, bits: 16)
+            .AddStick("Left", bits: 16)
+            .AddStick("Right", bits: 16)
             .AddButtons(24)
             .AddHat()
             .AddPidFfbBlock();
@@ -147,9 +149,19 @@ static partial class Program
             joystick.SetCooperativeLevel(window, CooperativeLevel.Exclusive | CooperativeLevel.Background);
             joystick.Acquire();
 
+            Console.WriteLine($"Capabilities: flags={joystick.Capabilities.Flags} axes={joystick.Capabilities.AxeCount} " +
+                              $"buttons={joystick.Capabilities.ButtonCount} povs={joystick.Capabilities.PovCount}");
+            foreach (var o in joystick.GetObjects())
+                Console.WriteLine($"  object {o.Name,-14} offset={o.Offset,-4} type={o.ObjectId.Flags} " +
+                                  $"usage={o.UsagePage:X2}/{o.Usage:X2} aspect={o.Aspect} ffmax={o.ForceResolution}");
             var actuators = joystick.GetObjects(DeviceObjectTypeFlags.ForceFeedbackActuator);
             Console.WriteLine($"Force-feedback actuators: {string.Join(", ", actuators.Select(a => $"{a.Name}@{a.Offset}"))}");
-            if (actuators.Count == 0) return Fail("The device reports no force-feedback actuator.");
+            if (actuators.Count == 0)
+            {
+                actuators = joystick.GetObjects(DeviceObjectTypeFlags.AbsoluteAxis);
+                if (actuators.Count == 0) return Fail("The device reports no axis at all.");
+                Console.WriteLine($"No actuator flagged; trying the first axis ({actuators[0].Name}) anyway.");
+            }
 
             var effects = joystick.GetEffects();
             Console.WriteLine($"Effects: {string.Join(", ", effects.Select(e => e.Name))}");

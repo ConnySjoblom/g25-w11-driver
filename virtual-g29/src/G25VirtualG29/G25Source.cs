@@ -66,6 +66,7 @@ sealed class G25Source : IDisposable
     {
         var timeout = waitForDevice ?? TimeSpan.Zero;
         var deadline = DateTime.UtcNow + timeout;
+        var nextNativeSwitch = DateTime.MinValue;
         do
         {
             var stream = TryAcquireStream();
@@ -76,6 +77,15 @@ sealed class G25Source : IDisposable
                 catch { name = "Logitech G25"; }
                 return new G25Source(stream, name);
             }
+            // A re-enumerated G25 (replug, or the restart that attaches HidHide)
+            // comes back in compatibility mode. The tray switches it to native
+            // mode, but may not be running; do it here too.
+            if (DateTime.UtcNow >= nextNativeSwitch)
+            {
+                nextNativeSwitch = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+                if (TrySwitchToNativeMode())
+                    Console.WriteLine("G25 found in compatibility mode (046D:C294); switched it to native mode.");
+            }
             if (DateTime.UtcNow < deadline) Thread.Sleep(250);
         } while (DateTime.UtcNow < deadline);
 
@@ -83,6 +93,29 @@ sealed class G25Source : IDisposable
             "No native physical G25 HID input found (expected 046D:C299 with 12-byte input and 8-byte output reports). "
             + "If Logitech G HUB is running it may have taken the wheel into compatibility mode (046D:C294); "
             + "switch it back to native mode (g25tool native, or replug).");
+    }
+
+    private const int G25CompatibilityProductId = 0xC294;
+
+    // Sends the native-mode command to a G25 in compatibility mode. True if a
+    // write went out (the wheel then re-enumerates as 046D:C299).
+    private static bool TrySwitchToNativeMode()
+    {
+        foreach (var device in DeviceList.Local.GetHidDevices(LogitechVendorId, G25CompatibilityProductId))
+        {
+            if (device.GetMaxOutputReportLength() < 8) continue;
+            try
+            {
+                using var stream = device.Open();
+                stream.Write(Libg25.NativeMode());
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Could not switch the G25 to native mode: {ex.Message}");
+            }
+        }
+        return false;
     }
 
     // Re-acquire the G25 after a USB re-enumeration. Returns false if the device
