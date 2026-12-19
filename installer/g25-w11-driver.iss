@@ -24,7 +24,7 @@ OutputBaseFilename=g25-w11-driver-{#AppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64
+ArchitecturesAllowed=x64os
 UninstallDisplayIcon={app}\bin\g25tray.exe
 WizardStyle=modern
 

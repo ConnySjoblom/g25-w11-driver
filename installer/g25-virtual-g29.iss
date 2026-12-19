@@ -30,8 +30,8 @@ OutputBaseFilename=g25-virtual-g29-{#AppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
 UninstallDisplayIcon={app}\g25vg29.exe
 WizardStyle=modern
 
