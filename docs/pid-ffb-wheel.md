@@ -124,6 +124,10 @@ strength 100%), so lower LMU's FFB strength if it feels clipped.
       - [x] Switching between PID and G29 mode.
 - [x] Worker log off by default (`config.json` `"Log": true`, or `pid-wheel --log`).
 - [x] Docs (virtual-g29/README.md).
+- [x] Installer stops a running bridge before replacing files and starts it
+      again afterwards (was: "DeleteFile failed; code 5" on clrjit.dll).
+- [x] Device name also written to the user's hive (the service runs as
+      SYSTEM; LMU kept showing the old "G25 PID Wheel (probe)").
 
 ## Risks and unknowns
 

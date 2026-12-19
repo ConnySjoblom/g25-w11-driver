@@ -59,6 +59,9 @@ Filename: "{app}\g25-virtual-g29.exe"; Parameters: "install-driver"; \
 ; Register the on-demand service (SDDL lets the tray start/stop it).
 Filename: "{app}\g25vg29.exe"; Parameters: "install"; \
   StatusMsg: "Registering the Virtual G29 bridge service..."; Flags: runhidden waituntilterminated
+; Setup stopped a running bridge to replace its files: start it again.
+Filename: "{sys}\sc.exe"; Parameters: "start g25vg29"; \
+  StatusMsg: "Restarting the wheel bridge..."; Flags: runhidden waituntilterminated; Check: ServiceWasRunning
 ; Per-user OEM / FFB metadata for the virtual G29 (no-op if the core driver is
 ; absent - GeForce NOW does not need it).
 Filename: "powershell.exe"; \
@@ -74,6 +77,33 @@ Filename: "{app}\g25vg29.exe"; Parameters: "uninstall"; Flags: runhidden waitunt
 Filename: "{app}\g25-virtual-g29.exe"; Parameters: "cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveVirtualG29"
 
 [Code]
+var
+  WasRunning: Boolean;
+
+function ServiceWasRunning: Boolean;
+begin
+  Result := WasRunning;
+end;
+
+{ The bridge service and its worker hold the files being replaced (clrjit.dll,
+  DeleteFile code 5). Stop them first and remember to start the service again. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  WasRunning := False;
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          '-NoProfile -ExecutionPolicy Bypass -Command "$s = Get-Service g25vg29 -ErrorAction SilentlyContinue; ' +
+          'if ($s -and $s.Status -ne ''Stopped'') { Stop-Service g25vg29 -Force -ErrorAction SilentlyContinue; ' +
+          '$r = 10 } else { $r = 0 }; ' +
+          'Get-Process g25-virtual-g29, g25vg29 -ErrorAction SilentlyContinue | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue; ' +
+          'Get-Process g25-virtual-g29, g25vg29 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; ' +
+          'exit $r"',
+          '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    WasRunning := Code = 10;
+end;
+
 function HidHideInstalled: Boolean;
 begin
   Result := RegKeyExists(HKLM, 'SOFTWARE\Nefarius Software Solutions e.U.\HidHide') or

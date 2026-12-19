@@ -98,6 +98,7 @@ static partial class Program
         log.Plain($"Creating virtual wheel: {PidWheelName} ({PidWheelVendorId:X4}:{PidWheelProductId:X4})");
         using var wheel = ctx.CreateController(profile);
         ctx.FinalizeNames();
+        SetUserOemName(options.UserSid, log);
         log.Line($"Virtual wheel created (backend {profile.Backend}).");
 
         // HidHide (below) hides the G25 from other processes only; this one is
@@ -167,6 +168,28 @@ static partial class Program
             }
             return 0;
         }
+    }
+
+    // DirectInput (and games' device lists) prefer the per-user OEMName over
+    // the HKLM one HIDMaestro writes. Under the service this process is SYSTEM,
+    // so also write the interactive user's hive; otherwise an old name (e.g.
+    // "G25 PID Wheel (probe)" from a manual run) sticks for that user.
+    static void SetUserOemName(string? userSid, ProbeLog log)
+    {
+        const string oem = @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM";
+        var subKey = $@"{oem}\VID_{PidWheelVendorId:X4}&PID_{PidWheelProductId:X4}";
+        void Write(Microsoft.Win32.RegistryKey root, string path)
+        {
+            try
+            {
+                using var key = root.CreateSubKey(path);
+                if (key?.GetValue("OEMName") as string == PidWheelName) return;
+                key?.SetValue("OEMName", PidWheelName, Microsoft.Win32.RegistryValueKind.String);
+            }
+            catch (Exception ex) { log.Line($"Could not set the device name for a user ({ex.Message})."); }
+        }
+        Write(Microsoft.Win32.Registry.CurrentUser, subKey);
+        if (!string.IsNullOrEmpty(userSid)) Write(Microsoft.Win32.Registry.Users, $@"{userSid}\{subKey}");
     }
 
     // Plays a constant force on the probe wheel through DirectInput, the way
