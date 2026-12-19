@@ -55,6 +55,9 @@ sealed class PidForceFeedback : IDisposable
     private int _writes, _updates, _clipped, _min = int.MaxValue, _max = int.MinValue;
     private long _statsStart = Stopwatch.GetTimestamp();
     private int _updatesSinceStats;   // Set Constant Force reports (callback thread, Interlocked)
+    private long _received;           // all FFB output reports, for the service's ffbHz
+    private long _lastReported;
+    private volatile int _pendingRange;  // degrees to apply on the writer thread, 0 = none
 
     public PidForceFeedback(ProbeLog log, int rangeDegrees, double userGain, bool invert)
     {
@@ -78,6 +81,7 @@ sealed class PidForceFeedback : IDisposable
     public void Handle(HMOutputPacket packet)
     {
         if (packet.Source != HMOutputSource.HidOutput) return;
+        Interlocked.Increment(ref _received);
         var d = packet.Data.Span;
         if (d.Length < 1) return;
 
@@ -148,6 +152,20 @@ sealed class PidForceFeedback : IDisposable
                 return;
             }
         }
+        _wake.Set();
+    }
+
+    /// <summary>FFB reports received since the last call (telemetry).</summary>
+    public long TakeReceivedDelta()
+    {
+        var now = Interlocked.Read(ref _received);
+        return now - Interlocked.Exchange(ref _lastReported, now);
+    }
+
+    /// <summary>Apply a new rotation range mid-session (SET_RANGE only).</summary>
+    public void SetRange(int degrees)
+    {
+        _pendingRange = degrees;
         _wake.Set();
     }
 
@@ -227,6 +245,12 @@ sealed class PidForceFeedback : IDisposable
         {
             _wake.WaitOne(5);
             if (_stopping) break;
+
+            if (Interlocked.Exchange(ref _pendingRange, 0) is var degrees and > 0 && Libg25.SetRange(degrees) is { } range)
+            {
+                if (!Write(range)) return;
+                _log.Line($"Wheel range: {degrees} deg");
+            }
 
             var force = DesiredForce(out var clipped);
             var command = Libg25.ConstantForce(force);

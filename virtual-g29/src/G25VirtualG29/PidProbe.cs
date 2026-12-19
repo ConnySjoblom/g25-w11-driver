@@ -19,7 +19,8 @@ static partial class Program
     // pid.codes test VID/PID (1209:0001 is reserved for private testing).
     const ushort PidWheelVendorId = 0x1209;
     const ushort PidWheelProductId = 0x0001;
-    const string PidWheelName = "G25 PID Wheel (probe)";
+    // One identity for pid-probe and pid-wheel, so game bindings carry over.
+    const string PidWheelName = "G25 PID Wheel";
 
     static int PidProbe(string[] args) => RunPidWheel(args, drive: false);
     static int PidWheel(string[] args) => RunPidWheel(args, drive: true);
@@ -78,7 +79,7 @@ static partial class Program
             .AddPidFfbBlock();
 
         var profile = new HMProfileBuilder()
-            .Id("g25-pid-wheel-probe")
+            .Id("g25-pid-wheel")
             .Name(PidWheelName)
             .Vendor("g25-w11-driver")
             .Vid(PidWheelVendorId)
@@ -90,7 +91,8 @@ static partial class Program
             .FromDescriptorBuilder(descriptor)
             .Build();
 
-        log.Line($"Creating virtual wheel {PidWheelVendorId:X4}:{PidWheelProductId:X4}...");
+        // Untimestamped status lines (Plain) are parsed by the g25vg29 service.
+        log.Plain($"Creating virtual wheel: {PidWheelName} ({PidWheelVendorId:X4}:{PidWheelProductId:X4})");
         using var wheel = ctx.CreateController(profile);
         ctx.FinalizeNames();
         log.Line($"Virtual wheel created (backend {profile.Backend}).");
@@ -103,6 +105,12 @@ static partial class Program
             ffb = new PidForceFeedback(log, options.WheelRangeDegrees, ffbGain, invertFfb);
         }
         using var ffbScope = ffb;
+        // Serialise G25 output with g25tray / g25ff.dll / g25tool, as the G29 bridge does.
+        using var writerLock = drive ? AcquireWriterLock() : null;
+        // Tray "Maximum rotation" changes, applied live (SET_RANGE only).
+        using var rangeWatcher = ffb != null && !string.IsNullOrEmpty(options.UserSid)
+            ? TrayRangeWatcher.Start(options.UserSid!, options.WheelRangeDegrees, ffb.SetRange, Shutdown.Token)
+            : null;
 
         var reports = new PidReportLogger(log, wheel, skipConstantForce: ffb != null);
         var handlerErrors = 0;
@@ -128,9 +136,10 @@ static partial class Program
         // Hide the physical G25 so games bind the virtual wheel only.
         using var hidHide = options.HideLocalG25 ? HidHide.Cloak(Environment.ProcessPath ?? "") : null;
 
+        log.Plain("Bridge is running (PID wheel" + (ffb != null ? ", force feedback to the G25)." : ", logging only)."));
         log.Line(ffb != null
-            ? "Live. Game force feedback is played on the G25. Hold the wheel lightly the first time."
-            : "Live. Nothing is sent to the G25 in this mode: the wheel will not move.");
+            ? "Game force feedback is played on the G25."
+            : "Nothing is sent to the G25 in this mode: the wheel will not move.");
         log.Line("Test: run 'g25-virtual-g29 pid-test' in a second terminal, or start the game. Ctrl+C stops.");
 
         G25Source? source = null;
@@ -140,7 +149,7 @@ static partial class Program
         using (source)
         {
             if (source != null)
-                return PumpG25(wheel, source, null, options, printEveryFrame: false);
+                return PumpG25(wheel, source, null, options, printEveryFrame: false, ffbCounter: ffb != null ? ffb.TakeReceivedDelta : null);
 
             var idle = new HMGamepadState
             {
@@ -304,6 +313,16 @@ sealed class ProbeLog : IDisposable
     {
         _file = new StreamWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read),
             new UTF8Encoding(false)) { AutoFlush = true };
+    }
+
+    /// <summary>Console without a timestamp (for the service to parse); the file keeps one.</summary>
+    public void Plain(string message)
+    {
+        lock (_gate)
+        {
+            Console.WriteLine(message);
+            _file.WriteLine($"{DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)} {message}");
+        }
     }
 
     public void Line(string message)

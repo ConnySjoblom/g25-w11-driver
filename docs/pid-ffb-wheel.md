@@ -104,8 +104,17 @@ strength 100%), so lower LMU's FFB strength if it feels clipped.
 - [ ] Map conditions to the G25 hardware slots (as g25ff does).
 
 ### Phase 3: packaging
-- [ ] Service and tray mode switch (G29 / PID), installer, cleanup.
-- [ ] Docs, validation notes.
+- [x] Service: `Mode` "g29" / "pid" (tray `HKCU\Software\g25-driver\VirtualWheel`
+      wins over `config.json`), runs `pid-wheel` with the stop event, the
+      user's SID (live rotation) and `%ProgramData%\g25vg29\pid-wheel.log`;
+      `FfbGainPercent`, `InvertFfb`. Status pipe reports `mode`.
+- [x] `pid-wheel`: service status lines (`Creating virtual wheel:`, `Bridge is
+      running`, telemetry with ffbHz), shared G25 writer lock, live range.
+- [x] Tray: "PID Wheel Mode" and "G29 Mode" entries; picking one restarts the
+      service in that mode, clicking the checked one turns it off.
+- [x] Device renamed "G25 PID Wheel" (was "(probe)"): rebind once.
+- [ ] Validate the tray / service flow on the test PC.
+- [x] Docs (virtual-g29/README.md).
 
 ## Risks and unknowns
 

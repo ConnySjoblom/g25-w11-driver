@@ -78,6 +78,7 @@ Status status() {
                 const auto state = json_string(json, "\"state\"");
                 if (state == "restarting") result.run = RunState::starting;
                 if (state == "wheel-lost") result.wheel_lost = true;
+                result.pid_mode = json_string(json, "\"mode\"") == "pid";
             }
             CloseHandle(pipe);
         }
