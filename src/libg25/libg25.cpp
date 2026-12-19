@@ -5,6 +5,7 @@
 #include "protocol/logitech_protocol.h"
 
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cstring>
 #include <span>
@@ -73,6 +74,36 @@ void g25_cmd_constant_force(int32_t force, uint8_t *out8) {
 }
 
 namespace {
+std::int16_t s16(int32_t value) { return static_cast<std::int16_t>(std::clamp<int32_t>(value, -32768, 32767)); }
+std::uint16_t u16(int32_t value) { return static_cast<std::uint16_t>(std::clamp<int32_t>(value, 0, 65535)); }
+}
+
+void g25_cmd_spring(int32_t left_boundary, int32_t right_boundary,
+                    int32_t left_coefficient, int32_t right_coefficient,
+                    int32_t clip, uint8_t *out8) {
+    if (out8 == nullptr) return;
+    auto left = s16(left_boundary), right = s16(right_boundary);
+    if (left > right) std::swap(left, right);
+    write_output(out8, g25::spring(left, right, s16(left_coefficient), s16(right_coefficient), u16(clip)));
+}
+
+void g25_cmd_damper(int32_t left_coefficient, int32_t right_coefficient, int32_t clip, uint8_t *out8) {
+    if (out8 == nullptr) return;
+    write_output(out8, g25::damper(s16(left_coefficient), s16(right_coefficient), u16(clip)));
+}
+
+void g25_cmd_friction(int32_t left_coefficient, int32_t right_coefficient, int32_t clip, uint8_t *out8) {
+    if (out8 == nullptr) return;
+    write_output(out8, g25::friction(s16(left_coefficient), s16(right_coefficient), u16(clip)));
+}
+
+int32_t g25_cmd_stop_slot(int32_t slot, uint8_t *out8) {
+    if (out8 == nullptr || slot < 0 || slot > 3) return -1;
+    write_output(out8, g25::stop_force_slot(static_cast<unsigned>(slot)));
+    return 0;
+}
+
+namespace {
 g25::Command passthrough(std::span<const std::uint8_t> payload) {
     g25::Command command{};
     const auto n = std::min<std::size_t>(payload.size(), command.size());
@@ -118,6 +149,6 @@ int32_t g25_ffb_translate(int32_t mode, const uint8_t *in, int32_t in_len, uint8
     return 1;
 }
 
-const char *g25_libg25_version(void) { return "0.2.0"; }
+const char *g25_libg25_version(void) { return "0.3.0"; }
 
 }

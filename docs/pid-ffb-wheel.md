@@ -1,6 +1,6 @@
 # Virtual PID force-feedback wheel (EAC-compatible FFB)
 
-Status: **Phases 0, 1 and 3 done**: PID Wheel Mode works from the tray in Le Mans Ultimate with EAC. Phase 2 (other effect types) open.
+Status: **Phases 0, 1 and 3 done**: PID Wheel Mode works from the tray in Le Mans Ultimate with EAC. **Phase 2** (all effect types) implemented, being tested on the wheel.
 
 ## Why
 
@@ -100,8 +100,23 @@ full range; LMU's own output reached +-100% in 45 of 228 seconds (in-game
 strength 100%), so lower LMU's FFB strength if it feels clipped.
 
 ### Phase 2: full effect set
-- [ ] Ramp, periodic, envelope, spring, damper, friction, inertia.
-- [ ] Map conditions to the G25 hardware slots (as g25ff does).
+- [x] `PidEffectEngine`: every PID report the HIDMaestro descriptor declares
+      (Set Effect, Envelope, Condition, Periodic, Constant, Ramp, Custom Force
+      Data / Set Custom Force, Effect Operation, Block Free, Device Control,
+      Device Gain).
+- [x] g25ff.dll's slot layout: slot 0 = sum of constant, ramp, square, sine,
+      triangle, sawtooth and custom forces with envelopes (computed in the
+      bridge); slot 1 = strongest spring; slot 2 = strongest damper or inertia;
+      slot 3 = strongest friction (G25 hardware conditions, libg25 0.3.0
+      encoders). Condition slots use g25ff's start / update / stop rule.
+- [x] Block 0: pid.dll writes type-specific parameters to block 0 and names
+      the effect, if at all, afterwards (Set Effect / Effect Operation; PadForge
+      sees the same). A block-0 write lands at once on the last effect of that
+      kind (LMU's streamed constant force) and moves to the effect named within
+      10 ms, undoing the guess.
+- [x] `pid-selftest` (run by CI) checks the engine against these patterns.
+- [ ] On the wheel: `pid-test --effect all` with `pid-wheel` running, then
+      games with springs/dampers.
 
 ### Phase 3: packaging
 - [x] Service: `Mode` "g29" / "pid" (tray `HKCU\Software\g25-driver\VirtualWheel`

@@ -2,6 +2,8 @@
 // Exercises the C ABI in src/libg25/libg25.cpp against the same golden vectors
 // the C++ protocol tests use, so the wrapper cannot drift from g25_protocol.
 #include "libg25/libg25.h"
+#include "protocol/force_feedback.h"
+#include <algorithm>
 
 #include <array>
 #include <cstdint>
@@ -84,6 +86,22 @@ void run() {
     g25_cmd_constant_force(-100000, cf_out.data());
     check(cf_out[3] == 0x00, "constant force clamps below -32768");
     g25_cmd_constant_force(0, nullptr);
+
+    // Conditions: same bytes as the protocol encoders (g25ff.dll's).
+    std::array<std::uint8_t, 8> c_out{};
+    g25_cmd_damper(32767, 32767, 19660, c_out.data());
+    { const auto expected = g25::damper(32767, 32767, 19660);
+      check(c_out[0] == 0 && std::equal(expected.begin(), expected.end(), c_out.begin() + 1), "damper matches encoder"); }
+    g25_cmd_friction(-16000, 16000, 65535, c_out.data());
+    { const auto expected = g25::friction(-16000, 16000, 65535);
+      check(std::equal(expected.begin(), expected.end(), c_out.begin() + 1), "friction matches encoder"); }
+    g25_cmd_spring(1000, -1000, 20000, 20000, 30000, c_out.data());   // reversed: swapped
+    { const auto expected = g25::spring(-1000, 1000, 20000, 20000, 30000);
+      check(std::equal(expected.begin(), expected.end(), c_out.begin() + 1), "spring swaps reversed boundaries"); }
+    g25_cmd_damper(5000, 5000, 0, c_out.data());
+    check(c_out[1] == 0x43, "damper clip 0 is the slot-2 stop form");
+    check(g25_cmd_stop_slot(3, c_out.data()) == 0 && c_out[1] == 0x83, "stop slot 3");
+    check(g25_cmd_stop_slot(4, c_out.data()) == -1, "stop slot out of range");
 
     check(std::strlen(g25_libg25_version()) > 0, "version string");
 }

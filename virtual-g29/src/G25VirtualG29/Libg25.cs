@@ -45,6 +45,18 @@ static partial class Libg25
     [LibraryImport(Dll, EntryPoint = "g25_cmd_constant_force")]
     private static partial void g25_cmd_constant_force(int force, Span<byte> out8);
 
+    [LibraryImport(Dll, EntryPoint = "g25_cmd_spring")]
+    private static partial void g25_cmd_spring(int leftBoundary, int rightBoundary, int leftCoefficient, int rightCoefficient, int clip, Span<byte> out8);
+
+    [LibraryImport(Dll, EntryPoint = "g25_cmd_damper")]
+    private static partial void g25_cmd_damper(int leftCoefficient, int rightCoefficient, int clip, Span<byte> out8);
+
+    [LibraryImport(Dll, EntryPoint = "g25_cmd_friction")]
+    private static partial void g25_cmd_friction(int leftCoefficient, int rightCoefficient, int clip, Span<byte> out8);
+
+    [LibraryImport(Dll, EntryPoint = "g25_cmd_stop_slot")]
+    private static partial int g25_cmd_stop_slot(int slot, Span<byte> out8);
+
     [LibraryImport(Dll, EntryPoint = "g25_ffb_translate")]
     private static partial int g25_ffb_translate(int mode, ReadOnlySpan<byte> input, int inLen, Span<byte> output, int outCap);
 
@@ -67,6 +79,21 @@ static partial class Libg25
     public static byte[] DisableAutocenter() { var b = new byte[8]; g25_cmd_disable_autocenter(b); return b; }
     /// <summary>Slot-0 constant force, -32768..32767 (libg25 0.2.0+).</summary>
     public static byte[] ConstantForce(int force) { var b = new byte[8]; g25_cmd_constant_force(force, b); return b; }
+
+    // Hardware condition slots (libg25 0.3.0+), the encoders g25ff.dll uses.
+    // Boundaries/coefficients -32768..32767, clip 0..65535 (0 = stop form).
+    /// <summary>Slot 1.</summary>
+    public static byte[] Spring(int leftBoundary, int rightBoundary, int leftCoefficient, int rightCoefficient, int clip)
+    { var b = new byte[8]; g25_cmd_spring(leftBoundary, rightBoundary, leftCoefficient, rightCoefficient, clip, b); return b; }
+    /// <summary>Slot 2.</summary>
+    public static byte[] Damper(int leftCoefficient, int rightCoefficient, int clip)
+    { var b = new byte[8]; g25_cmd_damper(leftCoefficient, rightCoefficient, clip, b); return b; }
+    /// <summary>Slot 3.</summary>
+    public static byte[] Friction(int leftCoefficient, int rightCoefficient, int clip)
+    { var b = new byte[8]; g25_cmd_friction(leftCoefficient, rightCoefficient, clip, b); return b; }
+    /// <summary>Stop one slot (0..3) and leave the others playing.</summary>
+    public static byte[] StopSlot(int slot)
+    { var b = new byte[8]; if (g25_cmd_stop_slot(slot, b) != 0) throw new ArgumentOutOfRangeException(nameof(slot)); return b; }
 
     /// <summary>SET_RANGE report (8 bytes) for 40..900 degrees, or null if out of range.</summary>
     public static byte[]? SetRange(int degrees)

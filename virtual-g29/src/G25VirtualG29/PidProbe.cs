@@ -214,8 +214,18 @@ static partial class Program
         var seconds = 5;
         int? push = null;
         var physical = false;
+        string? effectName = null;
         for (var i = 0; i < args.Length; i++)
         {
+            if (args[i] is "--effect")
+            {
+                effectName = i + 1 < args.Length ? args[i + 1].ToLowerInvariant() : "";
+                if (effectName != "all" && !TestEffects.ContainsKey(effectName))
+                {
+                    Console.Error.WriteLine($"--effect needs one of: all, {string.Join(", ", TestEffects.Keys)}");
+                    return 2;
+                }
+            }
             if (args[i] is "--seconds" && i + 1 < args.Length && int.TryParse(args[i + 1], out var n)) seconds = Math.Clamp(n, 1, 60);
             if (args[i] is "--push")
             {
@@ -265,6 +275,31 @@ static partial class Program
 
             var effects = joystick.GetEffects();
             Console.WriteLine($"Effects: {string.Join(", ", effects.Select(e => e.Name))}");
+
+            if (effectName != null)
+            {
+                var names = effectName == "all" ? TestEffects.Keys.ToList() : new List<string> { effectName };
+                var each = args.Contains("--seconds") ? seconds : effectName == "all" ? 4 : 8;
+                foreach (var name in names)
+                {
+                    var (guid, hint, build) = TestEffects[name];
+                    var p = build(each);
+                    p.Flags = EffectFlags.Cartesian | EffectFlags.ObjectOffsets;
+                    p.Gain = 10000;
+                    p.SamplePeriod = 0;
+                    p.TriggerButton = -1;
+                    p.SetAxes(new[] { (int)JoystickOffset.X }, new[] { 1 });
+                    Console.WriteLine($"{name}: {hint} ({each} s)");
+                    using var test = new Effect(joystick, guid, p);
+                    test.Start(1);
+                    Thread.Sleep(each * 1000);
+                    test.Stop();
+                    Thread.Sleep(500);
+                }
+                joystick.Unacquire();
+                Console.WriteLine("Done. The pid-wheel log lists what was playing each second.");
+                return 0;
+            }
 
             var parameters = new EffectParameters
             {
@@ -318,6 +353,53 @@ static partial class Program
             DestroyWindow(window);
         }
     }
+
+    // pid-test --effect: one DirectInput effect of each kind, with what to feel.
+    // Durations in microseconds; -1 is INFINITE.
+    static readonly Dictionary<string, (Guid Guid, string Hint, Func<int, EffectParameters> Build)> TestEffects = new()
+    {
+        ["spring"] = (EffectGuid.Spring, "turn the wheel by hand: it pulls back to the centre", _ => ConditionEffect(7000)),
+        ["damper"] = (EffectGuid.Damper, "turn the wheel quickly: it resists more the faster you turn", _ => ConditionEffect(10000)),
+        ["friction"] = (EffectGuid.Friction, "turn the wheel: an even drag at any speed", _ => ConditionEffect(8000)),
+        ["inertia"] = (EffectGuid.Inertia, "turn the wheel quickly (the G25 plays inertia as a damper)", _ => ConditionEffect(10000)),
+        ["sine"] = (EffectGuid.Sine, "hands off: the wheel rocks left and right twice a second", _ => PeriodicEffect(3000, 500_000)),
+        ["square"] = (EffectGuid.Square, "hands off: hard left/right knocks once a second", _ => PeriodicEffect(2500, 1_000_000)),
+        ["triangle"] = (EffectGuid.Triangle, "hands off: a smooth back-and-forth once a second", _ => PeriodicEffect(3000, 1_000_000)),
+        ["sawup"] = (EffectGuid.SawtoothUp, "hands off: a slow push one way, then a snap back", _ => PeriodicEffect(3000, 1_000_000)),
+        ["sawdown"] = (EffectGuid.SawtoothDown, "hands off: a snap one way, then a slow push back", _ => PeriodicEffect(3000, 1_000_000)),
+        ["ramp"] = (EffectGuid.RampForce, "hands off: the push builds from one side to the other", s => new EffectParameters
+        {
+            Duration = s * 1_000_000, Parameters = new RampForce { Start = -4000, End = 4000 },
+        }),
+        ["envelope"] = (EffectGuid.ConstantForce, "hands off: a push that fades in over 2 s and out over the last 2 s", s => new EffectParameters
+        {
+            Duration = s * 1_000_000, Parameters = new ConstantForce { Magnitude = 4000 },
+            Envelope = new Envelope { AttackLevel = 0, AttackTime = 2_000_000, FadeLevel = 0, FadeTime = 2_000_000 },
+        }),
+    };
+
+    static EffectParameters ConditionEffect(int coefficient) => new()
+    {
+        Duration = -1,
+        Parameters = new ConditionSet
+        {
+            Conditions = new[]
+            {
+                new Condition
+                {
+                    Offset = 0, DeadBand = 0,
+                    PositiveCoefficient = coefficient, NegativeCoefficient = coefficient,
+                    PositiveSaturation = 10000, NegativeSaturation = 10000,
+                },
+            },
+        },
+    };
+
+    static EffectParameters PeriodicEffect(int magnitude, int periodMicroseconds) => new()
+    {
+        Duration = -1,
+        Parameters = new PeriodicForce { Magnitude = magnitude, Offset = 0, Phase = 0, Period = periodMicroseconds },
+    };
 
     // A DirectInput product GUID starts with PID << 16 | VID.
     static bool ProductMatches(Guid product, ushort vid, ushort pid)
