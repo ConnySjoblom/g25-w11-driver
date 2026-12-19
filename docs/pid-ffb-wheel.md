@@ -1,6 +1,6 @@
 # Virtual PID force-feedback wheel (EAC-compatible FFB)
 
-Status: **Phase 1 works in Le Mans Ultimate with EAC** (`pid-wheel`); Phase 2/3 next.
+Status: **Phases 0, 1 and 3 done**: PID Wheel Mode works from the tray in Le Mans Ultimate with EAC. Phase 2 (other effect types) open.
 
 ## Why
 
@@ -121,8 +121,8 @@ strength 100%), so lower LMU's FFB strength if it feels clipped.
             rotation (540 deg) applied at start.
       - [x] Mode comes back on after a reboot.
       - [x] Rotation change while the mode is on (applied live, visible in LMU).
-      - [ ] Turning the mode off; switching between PID and G29 mode.
-- [ ] Before the release: turn the worker log (`pid-wheel.log`) off by default.
+      - [x] Switching between PID and G29 mode.
+- [x] Worker log off by default (`config.json` `"Log": true`, or `pid-wheel --log`).
 - [x] Docs (virtual-g29/README.md).
 
 ## Risks and unknowns

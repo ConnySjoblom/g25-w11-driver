@@ -34,12 +34,14 @@ outside the game process. Confirmed in Le Mans Ultimate with EAC.
   the other. The choice is stored as `HKCU\Software\g25-driver\VirtualWheel`.
 - Bind steering, pedals and buttons to **G25 PID Wheel** in the game (once).
 - Constant force only for now (all LMU uses); other effect types are Phase 2.
-- Worker log: `%ProgramData%\g25vg29\pid-wheel.log` (rewritten each start).
 - `%ProgramData%\g25vg29\config.json` options: `"Mode": "pid"` (default
   `"g29"`, used when the tray has not chosen), `"FfbGainPercent"` (0..200,
-  default 100), `"InvertFfb"`.
+  default 100), `"InvertFfb"`, and `"Log": true` to write
+  `%ProgramData%\g25vg29\pid-wheel.log` (off by default; rewritten each start).
+  The service reads the file each time the mode starts.
 - By hand, as Administrator: `g25-virtual-g29.exe pid-wheel [--ffb-gain N]
-  [--invert-ffb]`; `pid-test --push [M]` checks the force direction.
+  [--invert-ffb] [--log <path>]`; `pid-test --push [M]` checks the force
+  direction.
 
 Design and test notes: [../docs/pid-ffb-wheel.md](../docs/pid-ffb-wheel.md).
 

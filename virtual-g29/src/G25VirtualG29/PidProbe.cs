@@ -49,12 +49,15 @@ static partial class Program
             else rest.Add(args[i]);
         }
         var options = ParseOptions(rest.ToArray());
-        logPath ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-            $"g25-{command}-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+        // pid-probe is a diagnostic: it always logs (Desktop by default).
+        // pid-wheel writes a file only when asked with --log.
+        if (!drive)
+            logPath ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                $"g25-{command}-{DateTime.Now:yyyyMMdd-HHmmss}.log");
 
         RegisterShutdownSignals(options);
         using var log = new ProbeLog(logPath);
-        log.Line($"{PidWheelName}: log {logPath}");
+        log.Line(logPath != null ? $"{PidWheelName}: log {logPath}" : $"{PidWheelName}: no log file (add --log <path> for one)");
 
         using var ctx = new HMContext();
         if (options.InstallDriver)
@@ -306,13 +309,14 @@ static partial class Program
 /// <summary>Timestamped lines to the console and a log file.</summary>
 sealed class ProbeLog : IDisposable
 {
-    private readonly StreamWriter _file;
+    private readonly StreamWriter? _file;   // null: console only
     private readonly object _gate = new();
 
-    public ProbeLog(string path)
+    public ProbeLog(string? path)
     {
-        _file = new StreamWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read),
-            new UTF8Encoding(false)) { AutoFlush = true };
+        if (path != null)
+            _file = new StreamWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read),
+                new UTF8Encoding(false)) { AutoFlush = true };
     }
 
     /// <summary>Console without a timestamp (for the service to parse); the file keeps one.</summary>
@@ -321,7 +325,7 @@ sealed class ProbeLog : IDisposable
         lock (_gate)
         {
             Console.WriteLine(message);
-            _file.WriteLine($"{DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)} {message}");
+            _file?.WriteLine($"{DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)} {message}");
         }
     }
 
@@ -331,11 +335,11 @@ sealed class ProbeLog : IDisposable
         lock (_gate)
         {
             Console.WriteLine(line);
-            _file.WriteLine(line);
+            _file?.WriteLine(line);
         }
     }
 
-    public void Dispose() => _file.Dispose();
+    public void Dispose() => _file?.Dispose();
 }
 
 /// <summary>

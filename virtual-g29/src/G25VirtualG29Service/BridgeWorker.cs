@@ -177,8 +177,11 @@ sealed partial class BridgeWorker(
             yield return "--user-sid";
             yield return userSid;
         }
-        yield return "--log";
-        yield return Quote(PidLogPath());
+        if (cfg.Log)
+        {
+            yield return "--log";
+            yield return Quote(PidLogPath());
+        }
         if (cfg.FfbGainPercent != 100)
         {
             yield return "--ffb-gain";
@@ -309,6 +312,8 @@ sealed partial class BridgeWorker(
         public string Mode { get; init; } = "g29";
         public int FfbGainPercent { get; init; } = 100;
         public bool InvertFfb { get; init; }
+        // Write %ProgramData%\g25vg29\pid-wheel.log (PID mode). Off by default.
+        public bool Log { get; init; }
         public int WheelRangeDegrees { get; init; } = 900;
         public bool InstallDriver { get; init; }
         public bool InvertBrake { get; init; }
